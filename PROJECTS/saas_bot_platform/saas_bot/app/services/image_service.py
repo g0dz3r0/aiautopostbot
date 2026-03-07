@@ -112,7 +112,7 @@ def process_image(
                 except Exception:
                     pass
             if font is None:
-                font = ImageFont.load_default()
+                font = ImageFont.load_default()  # type: ignore[assignment]
 
             text = watermark_text.strip()
             bbox = draw.textbbox((0, 0), text, font=font)
@@ -139,7 +139,7 @@ def process_image(
                 drw.ellipse((x1 - 2 * r, y0, x1, y1), fill=fill)
                 drw.rectangle((x0 + r, y0, x1 - r, y1), fill=fill)
 
-            _draw_pill(draw, pill_x, pill_y, pill_x + pill_w, pill_y + pill_h, radius, (0, 0, 0, 160))
+            _draw_pill(draw, int(pill_x), int(pill_y), int(pill_x + pill_w), int(pill_y + pill_h), int(radius), (0, 0, 0, 160))
 
             # Текст по центру pill
             text_x = pill_x + (pill_w - text_w) // 2

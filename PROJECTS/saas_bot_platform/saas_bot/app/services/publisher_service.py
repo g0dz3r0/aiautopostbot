@@ -100,7 +100,18 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
             if not raw_media_bytes:
                 logger.warning(f"Could not download media, sending text only")
         else:
-            media_file_id = media_source  # file_id Telegram
+            # file_id — скачиваем через Telegram API чтобы применить watermark
+            if media_type != "video":
+                try:
+                    tg_file = await bot.get_file(media_source)
+                    if tg_file.file_path:
+                        buf = await bot.download_file(tg_file.file_path)
+                        if buf is not None:
+                            raw_media_bytes = buf.read()  # type: ignore[union-attr]
+                except Exception as e:
+                    logger.warning(f"Could not download file_id for watermark: {e}")
+            if not raw_media_bytes:
+                media_file_id = media_source  # fallback — отправляем как file_id без watermark
 
     # Загружаем watermarks каналов
     import json as _wj
