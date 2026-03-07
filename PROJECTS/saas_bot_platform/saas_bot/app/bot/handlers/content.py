@@ -1,0 +1,1889 @@
+"""Content bot handlers — каналы, источники, очередь, аналитика."""
+import asyncio
+from aiogram import F, Router
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.filters import StateFilter
+from aiogram.types import (
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+)
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.bot.keyboards import kb_moderation, kb_ai_styles
+from app.db.models import (
+    PostDraft, PostStatus, Project, Source,
+    SourceStatus, SourceType, User, UserRole, SubscriptionPlan,
+)
+from app.services.subscription_service import PLAN_LIMITS, subscription_service
+
+router = Router()
+
+import json
+
+# Все кнопки главного меню
+_MENU_BUTTONS = frozenset([
+    "📝 Очередь постов", "📢 Мои каналы", "📊 Аналитика",
+    "👤 Профиль", "ℹ️ Помощь", "📡 Мои источники",
+    "➕ Добавить источник", "💰 Доход", "📣 Рассылка",
+    "👥 Пользователи", "🔓 Купить доступ",
+])
+
+
+@router.message(StateFilter("*"), F.text.in_(_MENU_BUTTONS))
+async def cancel_any_fsm_on_menu(
+    message: Message, state: FSMContext,
+    session: AsyncSession, user: User, project: Project
+):
+    """Сбрасывает любое FSM-состояние при нажатии кнопки меню, затем выполняет нужный хендлер."""
+    current = await state.get_state()
+    if current is not None:
+        await state.clear()
+
+    txt = message.text
+    if txt == "📝 Очередь постов":
+        await show_queue(message, session, user, project)
+    elif txt == "📡 Мои источники":
+        await show_my_sources(message, session, user, project)
+    elif txt == "➕ Добавить источник":
+        await add_source_start(message, state, session, user, project)
+    elif txt == "📢 Мои каналы":
+        await show_channels(message, session, user, project)
+    elif txt == "📊 Аналитика":
+        await show_analytics(message, session, user, project)
+    elif txt == "👤 Профиль":
+        from app.bot.handlers.subscription import show_profile
+        await show_profile(message, user)
+    elif txt == "ℹ️ Помощь":
+        from app.bot.handlers.common import cmd_help
+        await cmd_help(message, user)
+    elif txt == "🔓 Купить доступ":
+        from app.bot.handlers.common import show_buy_access
+        await show_buy_access(message, user, session)
+    elif txt == "💰 Доход":
+        from app.bot.handlers.admin import show_revenue
+        await show_revenue(message, session, user)
+    elif txt == "📣 Рассылка":
+        from app.bot.handlers.admin import broadcast_start
+        await broadcast_start(message, user, state)
+    elif txt == "👥 Пользователи":
+        from app.bot.handlers.admin import show_all_users
+        await show_all_users(message, session, user)
+
+def _get_target_channels(source) -> list:
+    """Получает список целевых каналов источника."""
+    if not source.target_channels:
+        return []
+    try:
+        result = json.loads(source.target_channels)
+        return result if isinstance(result, list) else []
+    except Exception:
+        return []
+
+
+def _set_target_channels(source, channels: list):
+    """Сохраняет список целевых каналов в источник."""
+    source.target_channels = json.dumps(channels) if channels else None
+
+
+def _kb_channel_checkboxes(source_id: int, all_channels: list, selected: list, callback_prefix: str) -> "InlineKeyboardMarkup":
+    """Клавиатура с чекбоксами для выбора каналов."""
+    rows = []
+    for ch in all_channels:
+        is_selected = ch in selected
+        mark = "✅" if is_selected else "☑️"
+        rows.append([InlineKeyboardButton(
+            text=f"{mark} {ch}",
+            callback_data=f"{callback_prefix}:{source_id}:{ch}"
+        )])
+    # Кнопки подтверждения
+    rows.append([
+        InlineKeyboardButton(text="✅ Все каналы", callback_data=f"{callback_prefix}_all:{source_id}"),
+        InlineKeyboardButton(text="💾 Сохранить", callback_data=f"{callback_prefix}_save:{source_id}"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+class AddSourceState(StatesGroup):
+    waiting_link = State()
+    waiting_target_channel = State()
+
+class EditFooterState(StatesGroup):
+    waiting_footer = State()  # ждём текст нового футера
+
+
+class AddChannelState(StatesGroup):
+    waiting_channel = State()
+
+
+class AddPhotoState(StatesGroup):
+    waiting_photo = State()
+
+
+class EditPostState(StatesGroup):
+    waiting_text = State()
+
+
+class SourceAIState(StatesGroup):
+    waiting_prompt = State()   # ждём кастомный промпт
+
+
+class WatermarkState(StatesGroup):
+    waiting_text = State()     # ждём текст водяного знака
+
+
+class PreviewState(StatesGroup):
+    pass
+
+
+def _has_access(user: User) -> bool:
+    return user.role == UserRole.SUPER_ADMIN or user.subscription_plan != SubscriptionPlan.FREE
+
+
+def _no_access_msg() -> str:
+    return "🔒 Эта функция доступна по подписке.\n\nНажми 🔓 <b>Купить доступ</b>"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# МОИ КАНАЛЫ
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.message(F.text == "📢 Мои каналы")
+async def show_channels(message: Message, session: AsyncSession, user: User, project: Project):
+    if not _has_access(user):
+        await message.answer(_no_access_msg())
+        return
+
+    if user.role == UserRole.SUPER_ADMIN:
+        limits = PLAN_LIMITS[SubscriptionPlan.BUSINESS]
+    else:
+        limits = PLAN_LIMITS[user.subscription_plan]
+    max_ch = limits["max_channels"]
+
+    import json
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = json.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    # Загружаем сохранённые футеры
+    footers = {}
+    if project.channel_footers:
+        try:
+            footers = json.loads(project.channel_footers)
+        except Exception:
+            pass
+
+    text = f"📢 <b>Мои каналы</b> ({len(channels)}/{max_ch})\n\n"
+    if channels:
+        for i, ch in enumerate(channels, 1):
+            has_footer = "✏️" if footers.get(ch) else "➕"
+            text += f"{i}. <code>{ch}</code> {has_footer}\n"
+        text += "\n⚠️ Бот должен быть администратором в каждом канале!"
+    else:
+        text += "Каналов пока нет.\n\nДобавь первый канал — бот будет публиковать туда посты."
+
+    buttons = []
+    if len(channels) < max_ch:
+        buttons.append([InlineKeyboardButton(text="➕ Добавить канал", callback_data="channel:add")])
+    if channels:
+        buttons.append([InlineKeyboardButton(text="🗑 Удалить канал", callback_data="channel:delete")])
+        buttons.append([InlineKeyboardButton(text="📝 Настроить футеры", callback_data="channel:footers")])
+        buttons.append([InlineKeyboardButton(text="🖼 Водяные знаки", callback_data="channel:watermarks")])
+
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "channel:add")
+async def cb_add_channel(callback: CallbackQuery, state: FSMContext):
+    assert isinstance(callback.message, Message)
+    await callback.message.edit_text(
+        "➕ <b>Добавить канал</b>\n\n"
+        "Порядок действий:\n"
+        "1️⃣ Сначала добавь бота как администратора в канал\n"
+        "2️⃣ Дай ему право публикации сообщений\n"
+        "3️⃣ Затем отправь username канала сюда\n\n"
+        "Введи username канала:\n"
+        "<code>@mychannel</code>\n\n"
+        "/cancel для отмены."
+    )
+    await state.set_state(AddChannelState.waiting_channel)
+    await callback.answer()
+
+
+@router.message(AddChannelState.waiting_channel)
+async def process_channel(message: Message, state: FSMContext, session: AsyncSession, user: User, project: Project):
+    assert message.bot
+    channel = message.text.strip() if message.text else ""
+
+    # Отмена при нажатии на любую кнопку меню
+    if channel == "/cancel" or channel in [
+        "📝 Очередь постов", "📢 Мои каналы", "📊 Аналитика",
+        "👤 Профиль", "ℹ️ Помощь", "📡 Мои источники",
+        "➕ Добавить источник", "💰 Доход", "📣 Рассылка",
+        "👥 Пользователи", "🔓 Купить доступ",
+    ]:
+        await state.clear()
+        await message.answer("❌ Добавление канала отменено.")
+        return
+
+    import re as _re
+    is_username = bool(_re.match(r"^@[A-Za-z0-9_]+$", channel))
+    is_chat_id = bool(_re.match(r"^-100\d+$", channel))
+
+    if not is_username and not is_chat_id:
+        await message.answer(
+            "❌ Неверный формат.\n\n"
+            "Введи <code>@username</code> или числовой chat_id канала:\n"
+            "/cancel для отмены."
+        )
+        return
+
+    import json
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = json.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    if user.role == UserRole.SUPER_ADMIN:
+        limits = PLAN_LIMITS[SubscriptionPlan.BUSINESS]
+    else:
+        limits = PLAN_LIMITS[user.subscription_plan]
+    if len(channels) >= limits["max_channels"]:
+        await message.answer(f"❌ Лимит каналов: {limits['max_channels']} для плана {limits['name']}.")
+        await state.clear()
+        return
+
+    if channel in channels:
+        await message.answer("⚠️ Этот канал уже добавлен.")
+        await state.clear()
+        return
+
+    # Проверяем что бот является администратором канала
+    try:
+        bot_member = await message.bot.get_chat_member(chat_id=channel, user_id=(await message.bot.get_me()).id)
+        is_admin = bot_member.status in ("administrator", "creator")
+    except Exception as e:
+        err = str(e).lower()
+        if "chat not found" in err or "username not found" in err:
+            await message.answer(
+                f"❌ Канал <code>{channel}</code> не найден.\n\n"
+                f"Проверь username — он должен быть публичным."
+            )
+        else:
+            await message.answer(
+                f"❌ Не могу проверить канал <code>{channel}</code>.\n\n"
+                f"Убедись что:\n"
+                f"1️⃣ Сначала добавь бота @{(await message.bot.get_me()).username} в канал\n"
+                f"2️⃣ Назначь его администратором с правом публикации\n"
+                f"3️⃣ Затем добавь канал сюда"
+            )
+        return
+
+    if not is_admin:
+        bot_info = await message.bot.get_me()
+        await message.answer(
+            f"❌ Бот не является администратором в <code>{channel}</code>.\n\n"
+            f"Порядок действий:\n"
+            f"1️⃣ Открой канал <code>{channel}</code>\n"
+            f"2️⃣ Зайди в Управление каналом → Администраторы\n"
+            f"3️⃣ Добавь @{bot_info.username} с правом публикации сообщений\n"
+            f"4️⃣ Вернись и добавь канал снова"
+        )
+        return
+
+    channels.append(channel)
+    project.telegram_channel_id = json.dumps(channels)
+    await session.commit()
+
+    await message.answer(
+        f"✅ Канал <b>{channel}</b> добавлен!\n\n"
+        f"Теперь добавь источники — нажми ➕ <b>Добавить источник</b>"
+    )
+    await state.clear()
+
+
+@router.callback_query(F.data == "channel:delete")
+async def cb_delete_channel(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert isinstance(callback.message, Message)
+    import json
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = json.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    if not channels:
+        await callback.answer("Нет каналов для удаления", show_alert=True)
+        return
+
+    buttons = [
+        [InlineKeyboardButton(text=f"🗑 {ch}", callback_data=f"del_ch:{i}")]
+        for i, ch in enumerate(channels)
+    ]
+    await callback.message.edit_text(
+        "Выбери канал для удаления:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("del_ch:"))
+async def cb_confirm_delete_channel(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    import json
+    idx = int(callback.data.split(":")[1])
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = json.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    if idx >= len(channels):
+        await callback.answer("Канал не найден", show_alert=True)
+        return
+
+    removed = channels.pop(idx)
+    project.telegram_channel_id = json.dumps(channels) if channels else None
+    await session.commit()
+
+    await callback.message.edit_text(f"✅ Канал <b>{removed}</b> удалён.")
+    await callback.answer()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ФУТЕРЫ КАНАЛОВ
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.callback_query(F.data == "channel:footers")
+async def cb_channel_footers(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert isinstance(callback.message, Message)
+    import json
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = json.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    footers = {}
+    if project.channel_footers:
+        try:
+            footers = json.loads(project.channel_footers)
+        except Exception:
+            pass
+
+    if not channels:
+        await callback.answer("Нет каналов", show_alert=True)
+        return
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"{'✏️' if footers.get(ch) else '➕'} {ch}",
+            callback_data=f"edit_footer:{i}"
+        )]
+        for i, ch in enumerate(channels)
+    ])
+    await callback.answer()
+    await callback.message.answer(
+        "📝 <b>Футеры каналов</b>\n\n"
+        "Выбери канал чтобы задать свой футер.\n\n"
+        "<b>Переменные:</b>\n"
+        "• <code>{source}</code> — название источника\n\n"
+        "<b>Пример:</b>\n"
+        "<code>⭐️ <a href=\"https://t.me/mychannel\">Мой канал</a> | 📌 Источник: {source}</code>",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(F.data == "channel:watermarks")
+async def cb_channel_watermarks(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert isinstance(callback.message, Message)
+    import json as _j
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = _j.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    watermarks = {}
+    if project.channel_watermarks:
+        try:
+            watermarks = _j.loads(project.channel_watermarks)
+        except Exception:
+            pass
+
+    if not channels:
+        await callback.answer("Нет каналов", show_alert=True)
+        return
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"{'🖼 ' if watermarks.get(ch) else '➕ '}{ch}: {watermarks.get(ch, 'нет')}",
+            callback_data=f"edit_watermark:{i}"
+        )]
+        for i, ch in enumerate(channels)
+    ])
+    await callback.answer()
+    await callback.message.answer(
+        "🖼 <b>Водяные знаки на фото</b>\n\n"
+        "Выбери канал чтобы задать текст водяного знака.\n"
+        "Текст добавляется в правый нижний угол каждого фото.\n\n"
+        "<i>Пример: @mychannel</i>",
+        reply_markup=kb
+    )
+
+
+@router.callback_query(F.data.startswith("edit_watermark:"))
+async def cb_edit_watermark(callback: CallbackQuery, state: FSMContext, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    import json as _j
+    idx = int(callback.data.split(":")[1])
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = _j.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    if idx >= len(channels):
+        await callback.answer("Канал не найден", show_alert=True)
+        return
+
+    ch = channels[idx]
+    watermarks = {}
+    if project.channel_watermarks:
+        try:
+            watermarks = _j.loads(project.channel_watermarks)
+        except Exception:
+            pass
+
+    current_wm = watermarks.get(ch, "")
+    current_text = f"\n<i>Текущий: <b>{current_wm}</b></i>" if current_wm else "\n<i>Сейчас не задан</i>"
+
+    await state.update_data(watermark_channel=ch)
+    await state.set_state(WatermarkState.waiting_text)
+    await callback.answer()
+    await callback.message.answer(
+        f"🖼 <b>Водяной знак для {ch}</b>{current_text}\n\n"
+        f"Введи текст (например <code>@mychannel</code>)\n"
+        f"или <code>-</code> чтобы убрать.\n\n"
+        f"/cancel для отмены."
+    )
+
+
+@router.message(WatermarkState.waiting_text, F.text)
+async def process_watermark_text(message: Message, state: FSMContext, session: AsyncSession, project: Project):
+    import json as _j
+    text = message.text.strip() if message.text else ""
+    if text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+    if len(text) > 50:
+        await message.answer("⚠️ Максимум 50 символов. Сократи или /cancel.")
+        return
+
+    data = await state.get_data()
+    ch = data.get("watermark_channel", "")
+
+    watermarks = {}
+    if project.channel_watermarks:
+        try:
+            watermarks = _j.loads(project.channel_watermarks)
+        except Exception:
+            pass
+
+    if text == "-":
+        watermarks.pop(ch, None)
+        project.channel_watermarks = _j.dumps(watermarks, ensure_ascii=False) if watermarks else None
+        await session.commit()
+        await state.clear()
+        await message.answer(f"🗑 Водяной знак для <b>{ch}</b> убран.")
+    else:
+        watermarks[ch] = text
+        project.channel_watermarks = _j.dumps(watermarks, ensure_ascii=False)
+        await session.commit()
+        await state.clear()
+        await message.answer(
+            f"✅ Водяной знак для <b>{ch}</b>: <b>{text}</b>\n\n"
+            f"Будет добавляться на все фото при публикации в этот канал."
+        )
+
+
+@router.callback_query(F.data.startswith("edit_footer:"))
+async def cb_edit_footer(callback: CallbackQuery, state: FSMContext, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    import json
+    idx = int(callback.data.split(":")[1])
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = json.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    if idx >= len(channels):
+        await callback.answer("Канал не найден", show_alert=True)
+        return
+
+    ch = channels[idx]
+    footers = {}
+    if project.channel_footers:
+        try:
+            footers = json.loads(project.channel_footers)
+        except Exception:
+            pass
+
+    current = footers.get(ch, "")
+    await state.update_data(footer_channel=ch)
+    await state.set_state(EditFooterState.waiting_footer)
+    await callback.answer()
+
+    current_text = f"\n\n<b>Текущий футер:</b>\n{current}" if current else ""
+    await callback.message.answer(
+        f"✏️ <b>Футер для {ch}</b>{current_text}\n\n"
+        f"Просто напиши текст который будет в конце каждого поста.\n\n"
+        f"<b>Переменная</b> <code>{{source}}</code> — заменяется на название источника.\n\n"
+        f"<b>Чтобы сделать кликабельную ссылку:</b>\n"
+        f"<code>&lt;a href=\"https://t.me/ТУТ_ЮЗЕРНЕЙМ\"&gt;ТУТ ТЕКСТ&lt;/a&gt;</code>\n\n"
+        f"<b>Готовый пример (скопируй и замени на свои ссылки):</b>\n"
+        f"<code>⭐️ &lt;a href=\"https://t.me/ТОЙ_БОТ\"&gt;Купить звезды&lt;/a&gt; | "
+        f"💬 &lt;a href=\"https://t.me/ТОЙ_ЧАТ\"&gt;Чат&lt;/a&gt;\n"
+        f"📌 Источник: {{source}}</code>\n\n"
+        f"Отправь <code>сброс</code> — вернёт стандартный футер.\n"
+        f"/cancel — отмена.",
+        parse_mode="HTML",
+    )
+
+
+@router.message(EditFooterState.waiting_footer)
+async def process_footer_text(message: Message, state: FSMContext, session: AsyncSession, project: Project):
+    import json
+    text = (message.text or "").strip()
+
+    if text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+
+    data = await state.get_data()
+    ch = data.get("footer_channel", "")
+
+    footers = {}
+    if project.channel_footers:
+        try:
+            footers = json.loads(project.channel_footers)
+        except Exception:
+            pass
+
+    if text.lower() == "сброс":
+        footers.pop(ch, None)
+        project.channel_footers = json.dumps(footers) if footers else None
+        await session.commit()
+        await state.clear()
+        await message.answer(f"✅ Футер для <b>{ch}</b> сброшен на дефолтный.")
+        return
+
+    # Сохраняем новый футер
+    footers[ch] = text
+    project.channel_footers = json.dumps(footers)
+    await session.commit()
+    await state.clear()
+
+    await message.answer(
+        f"✅ Футер для <b>{ch}</b> сохранён!\n\n"
+        f"<b>Предпросмотр:</b>\n{text.replace('{source}', 'ИмяИсточника')}",
+        parse_mode="HTML",
+    )
+
+@router.message(F.text == "➕ Добавить источник")
+async def add_source_start(message: Message, state: FSMContext, session: AsyncSession, user: User, project: Project):
+    if not _has_access(user):
+        await message.answer(_no_access_msg())
+        return
+
+    can, msg = await subscription_service.check_source_limit(session, user, project.id)
+    if not can:
+        await message.answer(msg)
+        return
+
+    result = await session.execute(
+        select(Source).where(Source.project_id == project.id).order_by(Source.created_at.desc())
+    )
+    sources = list(result.scalars().all())
+    limits = PLAN_LIMITS[user.subscription_plan]
+
+    text = f"➕ <b>Добавить источник</b>\n\nИсточников: {len(sources)}/{limits['max_sources']}\n"
+    if sources:
+        text += "\n<b>Текущие источники:</b>\n"
+        emojis = {SourceStatus.ACTIVE: "✅", SourceStatus.PAUSED: "⏸", SourceStatus.ERROR: "❌"}
+        for s in sources:
+            text += f"{emojis.get(s.status, '•')} {s.name}\n"
+
+    text += "\n\nОтправь ссылку на источник:\n• <code>@channel</code>\n• <code>https://t.me/channel</code>\n• <code>https://twitter.com/username</code> или <code>https://x.com/username</code>\n• <code>https://example.com/rss.xml</code>"
+
+    await message.answer(text)
+    await state.set_state(AddSourceState.waiting_link)
+
+
+@router.message(AddSourceState.waiting_link)
+async def process_source_link(message: Message, state: FSMContext, session: AsyncSession, user: User, project: Project):
+    raw = message.text.strip() if message.text else ""
+
+    # Отмена
+    if raw == "/cancel" or raw in ["📝 Очередь постов", "📢 Мои каналы", "📊 Аналитика",
+                                      "👤 Профиль", "ℹ️ Помощь", "📡 Мои источники",
+                                      "➕ Добавить источник", "💰 Доход", "📣 Рассылка",
+                                      "👥 Пользователи", "🔓 Купить доступ"]:
+        await state.clear()
+        await message.answer("❌ Добавление источника отменено.")
+        return
+
+    import re as _re
+
+    def _classify(link: str):
+        """Возвращает (stype, name) или None если невалидно."""
+        link = link.strip()
+        if not link:
+            return None
+        if _re.match(r"^(@[A-Za-z0-9_]+|https?://t\.me/[A-Za-z0-9_]+|t\.me/[A-Za-z0-9_]+)$", link):
+            name = link.replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").replace("@", "").split("/")[0]
+            return (SourceType.TELEGRAM, name, link if link.startswith("http") else f"@{name}" if link.startswith("@") else link)
+        if _re.match(r"^(https?://)?(www\.)?(twitter\.com|x\.com)/[A-Za-z0-9_]+/?$", link):
+            name = link.rstrip("/").split("/")[-1].replace("@", "")
+            return (SourceType.TWITTER, f"𝕏 {name}", link)
+        if _re.match(r"^https?://\S+", link) and "t.me" not in link:
+            return (SourceType.RSS, link[:50], link)
+        return None
+
+    # Разбиваем на отдельные строки/слова
+    raw_items = [l.strip() for l in raw.replace(",", "\n").split("\n") if l.strip()]
+
+    # Если одна строка — возможно несколько через пробел (все начинаются с @)
+    if len(raw_items) == 1 and " " in raw_items[0]:
+        parts = raw_items[0].split()
+        if all(p.startswith("@") for p in parts):
+            raw_items = parts
+
+    # Классифицируем каждый
+    valid = []
+    invalid = []
+    for item in raw_items:
+        result = _classify(item)
+        if result:
+            valid.append(result)
+        else:
+            invalid.append(item)
+
+    if not valid:
+        await message.answer(
+            "⚠️ Не похоже на ссылку.\n\n"
+            "Отправь:\n• <code>@channel</code>\n• <code>https://t.me/channel</code>\n"
+            "• <code>https://twitter.com/username</code>\n"
+            "• <code>https://example.com/rss.xml</code>\n\n"
+            "Можно несколько через перенос строки:\n"
+            "<code>@channel1\n@channel2\n@channel3</code>\n\n"
+            "Или /cancel для отмены."
+        )
+        return
+
+    # Если один источник и multi-channel — показываем выбор канала
+    import json as _json
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = _json.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    has_multi_channel = len(channels) > 1
+    can_assign = user.subscription_plan in (SubscriptionPlan.PRO, SubscriptionPlan.BUSINESS)
+
+    if len(valid) == 1 and has_multi_channel and can_assign:
+        stype, name, link = valid[0]
+        await state.update_data(source_link=link, source_name=name, source_type=stype.value, sel_channels=[])
+        await state.set_state(AddSourceState.waiting_target_channel)
+        kb = _build_channel_kb(channels, selected=[], source_id=0, prefix="new_src_ch")
+        await message.answer(
+            f"📡 Источник <b>{name}</b>\n\nВ какие каналы публиковать?\n"
+            f"<i>Нажимай на каналы чтобы выбрать, потом 💾 Сохранить</i>",
+            reply_markup=kb,
+        )
+        return
+
+    # Проверяем лимиты
+    limits = PLAN_LIMITS[SubscriptionPlan.BUSINESS if user.role == UserRole.SUPER_ADMIN else user.subscription_plan]
+    max_s = limits["max_sources"]
+    existing_count_result = await session.execute(
+        select(func.count()).where(Source.project_id == project.id)
+    )
+    existing_count = existing_count_result.scalar() or 0
+    available = max_s - existing_count if max_s < 9999 else len(valid)
+
+    if available <= 0:
+        await message.answer(f"⛔ Достигнут лимит источников ({max_s}). Удалите лишние или улучшите план.")
+        await state.clear()
+        return
+
+    if len(valid) > available:
+        await message.answer(f"⚠️ Можно добавить ещё {available} из {len(valid)}. Добавляю первые {available}.")
+        valid = valid[:available]
+
+    # Добавляем все источники
+    added, skipped = 0, 0
+    added_names = []
+    from app.db.session import async_session_factory
+    from app.services.parser_service import initial_parse_source
+
+    for stype, name, link in valid:
+        ex = await session.execute(
+            select(Source).where(Source.project_id == project.id, Source.source_url == link)
+        )
+        if ex.scalar_one_or_none():
+            skipped += 1
+            continue
+
+        target_ch = channels if len(channels) == 1 else []
+        source = Source(
+            project_id=project.id,
+            name=name,
+            source_url=link,
+            source_type=stype,
+            status=SourceStatus.ACTIVE,
+            total_collected=0,
+            target_channels=_json.dumps(target_ch) if target_ch else None,
+        )
+        session.add(source)
+        await session.flush()
+        added_names.append(name)
+        source_id = source.id
+
+        # Запускаем парсинг в фоне
+        async def _parse(sid=source_id):
+            await initial_parse_source(sid, async_session_factory)
+        asyncio.create_task(_parse())
+        added += 1
+
+    await session.commit()
+    await state.clear()
+
+    skip_text = f", {skipped} уже были" if skipped else ""
+    invalid_text = f"\n⚠️ Не распознаны: {', '.join(invalid)}" if invalid else ""
+    names_text = "\n".join(f"✅ {n}" for n in added_names)
+
+    await message.answer(
+        f"{'✅ Добавлено' if added else '⚠️ Ничего не добавлено'}: <b>{added}</b> источников{skip_text}\n\n"
+        f"{names_text}{invalid_text}\n\n"
+        f"⏳ Парсинг запустится автоматически."
+    )
+
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ХЕЛПЕРЫ: КАНАЛЫ ИСТОЧНИКА
+# ──────────────────────────────────────────────────────────────────────────────
+
+async def _create_source_and_parse(message_or_cb, session, project, state, *, link, name, stype, target_channels):
+    """Создаёт источник и запускает первичный парсинг."""
+    from app.db.session import async_session_factory
+    from app.services.parser_service import initial_parse_source
+
+    channels_json = json.dumps(target_channels) if target_channels else None
+    source = Source(
+        project_id=project.id,
+        name=name,
+        source_url=link,
+        source_type=stype,
+        status=SourceStatus.ACTIVE,
+        total_collected=0,
+        target_channels=channels_json,
+    )
+    session.add(source)
+    await session.flush()
+    source_id = source.id
+    await session.commit()
+    await state.clear()
+
+    ch_text = ", ".join(target_channels) if target_channels else "все каналы"
+    send = message_or_cb.answer if hasattr(message_or_cb, 'answer') else message_or_cb.message.answer
+    await send(
+        f"✅ Источник <b>{name}</b> добавлен!\n"
+        f"📢 Публикация: {ch_text}\n"
+        f"⏳ Загружаю последние посты..."
+    )
+
+    try:
+        count = await initial_parse_source(source_id, async_session_factory)
+        if count:
+            await send(f"📥 Загружено <b>{count}</b> постов → проверь 📝 Очередь постов")
+        else:
+            await send("ℹ️ Новых постов не найдено. Возможно канал закрытый или пустой.")
+    except Exception as e:
+        await send(f"⚠️ Не удалось загрузить посты: {e}")
+
+
+def _build_channel_kb(all_channels: list, selected: list, source_id: int, prefix: str) -> InlineKeyboardMarkup:
+    """Чекбоксы выбора каналов."""
+    rows = []
+    for ch in all_channels:
+        mark = "✅" if ch in selected else "☑️"
+        rows.append([InlineKeyboardButton(
+            text=f"{mark} {ch}",
+            callback_data=f"{prefix}:toggle:{source_id}:{ch}"
+        )])
+    rows.append([
+        InlineKeyboardButton(text="📡 Все каналы", callback_data=f"{prefix}:all:{source_id}"),
+        InlineKeyboardButton(text="💾 Сохранить", callback_data=f"{prefix}:save:{source_id}"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _get_project_channels(project) -> list:
+    try:
+        ch = json.loads(project.telegram_channel_id)
+        if isinstance(ch, str):
+            return [ch]
+        return ch if isinstance(ch, list) else []
+    except Exception:
+        return [project.telegram_channel_id] if project.telegram_channel_id else []
+
+
+def _get_source_channels(source) -> list:
+    try:
+        return json.loads(source.target_channels) if source.target_channels else []
+    except Exception:
+        return []
+
+
+# ── Тоггл чекбокса при добавлении нового источника ──
+@router.callback_query(F.data.startswith("new_src_ch:toggle:"))
+async def cb_new_src_toggle(callback: CallbackQuery, state: FSMContext, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    _, _, _, ch = callback.data.split(":", 3)
+    data = await state.get_data()
+    sel = list(data.get("sel_channels", []))
+    if ch in sel:
+        sel.remove(ch)
+    else:
+        sel.append(ch)
+    await state.update_data(sel_channels=sel)
+    all_ch = _get_project_channels(project)
+    await callback.message.edit_reply_markup(
+        reply_markup=_build_channel_kb(all_ch, sel, source_id=0, prefix="new_src_ch")
+    )
+    await callback.answer()
+
+
+# ── Выбрать все каналы ──
+@router.callback_query(F.data.startswith("new_src_ch:all:"))
+async def cb_new_src_all(callback: CallbackQuery, state: FSMContext, project: Project):
+    assert isinstance(callback.message, Message)
+    all_ch = _get_project_channels(project)
+    await state.update_data(sel_channels=all_ch)
+    await callback.message.edit_reply_markup(
+        reply_markup=_build_channel_kb(all_ch, all_ch, source_id=0, prefix="new_src_ch")
+    )
+    await callback.answer("✅ Выбраны все каналы")
+
+
+# ── Сохранить выбор и создать источник ──
+@router.callback_query(F.data.startswith("new_src_ch:save:"))
+async def cb_new_src_save(
+    callback: CallbackQuery, state: FSMContext,
+    session: AsyncSession, project: Project
+):
+    assert isinstance(callback.message, Message)
+    data = await state.get_data()
+    link = data.get("source_link", "")
+    name = data.get("source_name", "")
+    stype_str = data.get("source_type", "telegram")
+    sel = data.get("sel_channels", [])
+
+    if not link:
+        await callback.answer("❌ Ошибка — повтори добавление", show_alert=True)
+        await state.clear()
+        return
+
+    if not sel:
+        await callback.answer("⚠️ Выбери хотя бы один канал", show_alert=True)
+        return
+
+    stype = SourceType(stype_str)
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await _create_source_and_parse(
+        callback, session, project, state,
+        link=link, name=name, stype=stype, target_channels=sel,
+    )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# АНАЛИТИКА
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.message(F.text == "📊 Аналитика")
+async def show_analytics(message: Message, session: AsyncSession, user: User, project: Project):
+    if not _has_access(user):
+        await message.answer(_no_access_msg())
+        return
+
+    import json
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = json.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    total_sources = await session.scalar(
+        select(func.count(Source.id)).where(Source.project_id == project.id)
+    ) or 0
+    active_sources = await session.scalar(
+        select(func.count(Source.id)).where(
+            Source.project_id == project.id, Source.status == SourceStatus.ACTIVE
+        )
+    ) or 0
+    pending = await session.scalar(
+        select(func.count(PostDraft.id)).where(
+            PostDraft.project_id == project.id, PostDraft.status == PostStatus.PENDING_APPROVAL
+        )
+    ) or 0
+    published = await session.scalar(
+        select(func.count(PostDraft.id)).where(
+            PostDraft.project_id == project.id, PostDraft.status == PostStatus.APPROVED
+        )
+    ) or 0
+
+    limits = PLAN_LIMITS[user.subscription_plan]
+    channels_text = ", ".join(channels) if channels else "не настроены"
+
+    await message.answer(
+        f"📊 <b>Аналитика</b>\n\n"
+        f"📢 <b>Каналы:</b> {channels_text}\n\n"
+        f"📡 <b>Источники:</b> {total_sources}/{limits['max_sources']} (активных: {active_sources})\n\n"
+        f"📝 <b>Посты:</b>\n"
+        f"  На проверке: {pending}\n"
+        f"  Опубликовано: {published}\n"
+        f"  В этом месяце: {user.posts_used_this_month}/{limits['max_posts_per_month']}\n\n"
+        f"💳 <b>План:</b> {limits['name']}\n"
+        f"📅 <b>До:</b> {user.subscription_expires_at.strftime('%d.%m.%Y') if user.subscription_expires_at else '—'}"
+    )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ОЧЕРЕДЬ ПОСТОВ
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.message(F.text == "📝 Очередь постов")
+async def show_queue(message: Message, session: AsyncSession, user: User, project: Project):
+    if not _has_access(user):
+        await message.answer(_no_access_msg())
+        return
+
+    result = await session.execute(
+        select(PostDraft)
+        .where(PostDraft.project_id == project.id, PostDraft.status == PostStatus.PENDING_APPROVAL)
+        .order_by(PostDraft.created_at.asc())
+        .limit(5)
+    )
+    drafts = list(result.scalars().all())
+
+    if not drafts:
+        await message.answer(
+            "📝 <b>Очередь пуста</b>\n\n"
+            "Новые посты появятся здесь после того как бот спарсит их из источников."
+        )
+        return
+
+    await message.answer(f"📝 Постов на проверке: <b>{len(drafts)}</b>")
+
+    # Загружаем источники для всех постов одним запросом
+    source_ids = [d.source_id for d in drafts if d.source_id]
+    sources_map = {}
+    if source_ids:
+        src_result = await session.execute(
+            select(Source).where(Source.id.in_(source_ids))
+        )
+        for s in src_result.scalars().all():
+            sources_map[s.id] = s
+
+    def _strip_footer(text: str) -> str:
+        """Убирает футер из текста для отображения в очереди."""
+        import re as _re
+        # Сначала пробуем убрать дефолтный футер (⭐📌💬)
+        clean = _re.sub(r'\n\n[⭐📌💬🔀].+$', '', text, flags=_re.DOTALL).strip()
+        if clean != text.strip():
+            return clean
+        # Кастомный футер — всегда последний параграф после \n\n
+        # Убираем его если параграфов больше одного
+        parts = text.strip().split('\n\n')
+        if len(parts) > 1:
+            return '\n\n'.join(parts[:-1]).strip()
+        return text.strip()
+
+    for draft in drafts:
+        ai_text = draft.rewritten_text or ""
+        orig_text = draft.original_text or ""
+
+        # Строим шапку поста — источник и канал назначения
+        header_parts = []
+        src = sources_map.get(draft.source_id) if draft.source_id else None
+        if src:
+            header_parts.append(f"📡 <b>{src.name}</b>")
+            tch = _get_source_channels(src)
+            if tch:
+                header_parts.append(f"➡️ {', '.join(tch)}")
+            else:
+                header_parts.append("➡️ все каналы")
+        header = "  ".join(header_parts) + "\n\n" if header_parts else ""
+
+        # Показываем без футера
+        ai_clean = _strip_footer(ai_text) if ai_text else ""
+        orig_clean = _strip_footer(orig_text) if orig_text else ""
+
+        if ai_clean and orig_clean and ai_clean != orig_clean:
+            orig_preview = orig_clean[:400] + ("..." if len(orig_clean) > 400 else "")
+            ai_preview = ai_clean[:1500] + ("..." if len(ai_clean) > 1500 else "")
+            display_text = (
+                f"{header}"
+                f"📄 <b>Оригинал:</b>\n<i>{orig_preview}</i>\n\n"
+                f"🤖 <b>AI версия:</b>\n{ai_preview}"
+            )
+        else:
+            display_text = header + (ai_clean or orig_clean)[:3000]
+
+        has_media = bool(draft.media_url or draft.custom_media)
+        kb = kb_moderation(draft.id, has_media=has_media)
+
+        if draft.custom_media:
+            await message.answer_photo(photo=draft.custom_media, caption=display_text[:1024], reply_markup=kb)
+        else:
+            await message.answer(display_text, reply_markup=kb)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# МОДЕРАЦИЯ
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.callback_query(F.data.startswith("approve:"))
+async def cb_approve(callback: CallbackQuery, session: AsyncSession, user: User, project: Project):
+    assert callback.data
+    assert callback.bot
+    assert isinstance(callback.message, Message)
+    draft_id = int(callback.data.split(":")[1])
+    can, msg = await subscription_service.check_post_limit(user)
+    if not can:
+        await callback.answer(msg, show_alert=True)
+        return
+    result = await session.execute(
+        select(PostDraft).where(PostDraft.id == draft_id, PostDraft.project_id == project.id)
+    )
+    draft = result.scalar_one_or_none()
+    if not draft:
+        await callback.answer("Пост не найден", show_alert=True)
+        return
+    draft.status = PostStatus.APPROVED
+    draft.approved_by = user.telegram_id
+    await subscription_service.increment_post_usage(user)
+    await session.commit()
+
+    # Публикуем сразу в канал
+    from app.services.publisher_service import publish_post
+    bot = callback.bot
+    ok = await publish_post(bot, session, draft)
+    if ok:
+        await callback.message.edit_text("✅ Пост опубликован в канал!")
+    else:
+        await callback.message.edit_text(
+            "✅ Пост одобрен, но не удалось отправить в канал.\n"
+            "Проверь что бот добавлен как администратор в канал."
+        )
+    await callback.answer("✅")
+
+
+@router.callback_query(F.data.startswith("reject:"))
+async def cb_reject(callback: CallbackQuery, session: AsyncSession, user: User, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    draft_id = int(callback.data.split(":")[1])
+    result = await session.execute(
+        select(PostDraft).where(PostDraft.id == draft_id, PostDraft.project_id == project.id)
+    )
+    draft = result.scalar_one_or_none()
+    if not draft:
+        await callback.answer("Пост не найден", show_alert=True)
+        return
+    draft.status = PostStatus.REJECTED
+    await session.commit()
+    await callback.message.edit_text("❌ Пост отклонён")
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("add_photo:"))
+async def cb_add_photo(callback: CallbackQuery, state: FSMContext, user: User):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    can, msg = await subscription_service.check_post_limit(user)
+    if not can:
+        await callback.answer(msg, show_alert=True)
+        return
+    draft_id = int(callback.data.split(":")[1])
+    await state.update_data(draft_id=draft_id)
+    await state.set_state(AddPhotoState.waiting_photo)
+    await callback.message.answer("🖼 Отправь фото для поста:")
+    await callback.answer()
+
+
+@router.message(AddPhotoState.waiting_photo, F.photo)
+async def process_photo(message: Message, state: FSMContext, session: AsyncSession, user: User, project: Project):
+    data = await state.get_data()
+    draft_id = data.get("draft_id")
+    result = await session.execute(
+        select(PostDraft).where(PostDraft.id == draft_id, PostDraft.project_id == project.id)
+    )
+    draft = result.scalar_one_or_none()
+    if not draft:
+        await message.answer("❌ Пост не найден")
+        await state.clear()
+        return
+
+    # Сохраняем file_id фото
+    assert message.photo
+    file_id = message.photo[-1].file_id
+    draft.custom_media = file_id
+    await session.commit()
+    await state.clear()
+
+    # Показываем пост с новым фото и кнопками модерации
+    ai_text = draft.rewritten_text or draft.original_text or ""
+    assert draft_id is not None
+    kb = kb_moderation(draft_id, has_media=True)
+    try:
+        await message.answer_photo(
+            photo=file_id,
+            caption=f"✅ Фото добавлено!\n\n{ai_text[:1024]}",
+            reply_markup=kb
+        )
+    except Exception:
+        await message.answer(f"✅ Фото сохранено для поста #{draft_id}", reply_markup=kb)
+
+
+@router.message(AddPhotoState.waiting_photo)
+async def process_photo_wrong(message: Message, state: FSMContext):
+    """Пользователь прислал не фото."""
+    if message.text and message.text in [
+        "📝 Очередь постов", "📢 Мои каналы", "📊 Аналитика",
+        "👤 Профиль", "ℹ️ Помощь", "📡 Мои источники",
+        "➕ Добавить источник", "/cancel"
+    ]:
+        await state.clear()
+        await message.answer("❌ Добавление фото отменено.")
+        return
+    await message.answer("⚠️ Отправь именно фото (не файл). Или /cancel для отмены.")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# МЕДИА — ОРИГИНАЛ / УДАЛИТЬ
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.callback_query(F.data.startswith("use_original_media:"))
+async def cb_use_original_media(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    draft_id = int(callback.data.split(":")[1])
+    result = await session.execute(
+        select(PostDraft).where(PostDraft.id == draft_id, PostDraft.project_id == project.id)
+    )
+    draft = result.scalar_one_or_none()
+    if not draft or not draft.media_url:
+        await callback.answer("Медиа не найдено", show_alert=True)
+        return
+
+    await callback.answer("⏳ Загружаю медиа...")
+
+    # Скачиваем фото и отправляем боту чтобы получить file_id
+    try:
+        import aiohttp as _aiohttp
+        from aiogram.types import BufferedInputFile
+        async with _aiohttp.ClientSession() as http:
+            async with http.get(draft.media_url, timeout=_aiohttp.ClientTimeout(total=15)) as resp:
+                if resp.status == 200:
+                    data = await resp.read()
+                    ext = "jpg" if draft.media_type == "photo" else "mp4"
+                    input_file = BufferedInputFile(data, filename=f"media.{ext}")
+                    # Отправляем во временное сообщение чтобы получить file_id
+                    sent = await callback.message.answer_photo(
+                        photo=input_file,
+                        caption="✅ Медиа загружено — будет добавлено к посту при публикации"
+                    )
+                    # Сохраняем file_id для дальнейшей публикации
+                    if sent.photo:
+                        draft.custom_media = sent.photo[-1].file_id
+                    await session.commit()
+                    try:
+                        await callback.message.edit_reply_markup(
+                            reply_markup=kb_moderation(draft_id, has_media=True)
+                        )
+                    except Exception:
+                        pass
+                    return
+    except Exception as e:
+        pass
+
+    # Если не удалось скачать — сохраняем URL как есть
+    draft.custom_media = draft.media_url
+    await session.commit()
+    await callback.message.answer("✅ Оригинальное медиа будет добавлено к посту")
+    try:
+        await callback.message.edit_reply_markup(
+            reply_markup=kb_moderation(draft_id, has_media=True)
+        )
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("remove_media:"))
+async def cb_remove_media(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    draft_id = int(callback.data.split(":")[1])
+    result = await session.execute(
+        select(PostDraft).where(PostDraft.id == draft_id, PostDraft.project_id == project.id)
+    )
+    draft = result.scalar_one_or_none()
+    if not draft:
+        await callback.answer("Пост не найден", show_alert=True)
+        return
+    draft.custom_media = None
+    await session.commit()
+    await callback.answer("🗑 Медиа удалено")
+    try:
+        await callback.message.edit_reply_markup(
+            reply_markup=kb_moderation(draft_id, has_media=bool(draft.media_url))
+        )
+    except Exception:
+        pass
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# РЕДАКТИРОВАНИЕ ПОСТА
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.callback_query(F.data.startswith("edit:"))
+async def cb_edit_post(callback: CallbackQuery, state: FSMContext):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    draft_id = int(callback.data.split(":")[1])
+    await state.update_data(draft_id=draft_id)
+    await state.set_state(EditPostState.waiting_text)
+    await callback.message.answer(
+        "✏️ Отправь новый текст поста\n\n"
+        "<i>Футер с ссылками и источником добавится автоматически.</i>"
+    )
+    await callback.answer()
+
+
+@router.message(EditPostState.waiting_text, F.text)
+async def process_edit_text(message: Message, state: FSMContext, session: AsyncSession, project: Project):
+    data = await state.get_data()
+    draft_id = data.get("draft_id")
+
+    result = await session.execute(
+        select(PostDraft).where(PostDraft.id == draft_id, PostDraft.project_id == project.id)
+    )
+    draft = result.scalar_one_or_none()
+    if not draft:
+        await message.answer("❌ Пост не найден")
+        await state.clear()
+        return
+
+    # Добавляем футер к отредактированному тексту
+    from app.services.parser_service import clean_post
+    from app.db.models import Source
+    source_name = ""
+    if draft.source_id:
+        src = await session.get(Source, draft.source_id)
+        source_name = src.name if src else ""
+    assert message.text
+    draft.rewritten_text = clean_post(message.text, source_name)
+    await session.commit()
+
+    assert draft_id is not None
+    await message.answer(
+        "✅ Текст обновлён с футером!\n\nПост ждёт в очереди — одобри его когда будет готов.",
+        reply_markup=kb_moderation(draft_id)
+    )
+    await state.clear()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ПРЕДПРОСМОТР ПОСТА
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.callback_query(F.data.startswith("preview:"))
+async def cb_preview(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    draft_id = int(callback.data.split(":")[1])
+    result = await session.execute(
+        select(PostDraft).where(PostDraft.id == draft_id, PostDraft.project_id == project.id)
+    )
+    draft = result.scalar_one_or_none()
+    if not draft:
+        await callback.answer("Пост не найден", show_alert=True)
+        return
+
+    text = draft.rewritten_text or draft.original_text or ""
+    media = draft.custom_media or draft.media_url
+
+    await callback.answer()
+
+    if media:
+        if draft.media_type == "video":
+            try:
+                await callback.message.answer_video(video=media, caption=f"👁 <b>Предпросмотр:</b>\n\n{text}")
+            except Exception:
+                await callback.message.answer(f"👁 <b>Предпросмотр:</b>\n\n{text}\n\n<i>[Видео: {media}]</i>")
+        else:
+            try:
+                await callback.message.answer_photo(photo=media, caption=f"👁 <b>Предпросмотр:</b>\n\n{text}")
+            except Exception:
+                # Если URL не работает — показываем только текст
+                await callback.message.answer(f"👁 <b>Предпросмотр:</b>\n\n{text}\n\n<i>[Фото из источника — будет добавлено при публикации]</i>")
+    else:
+        from aiogram.types import LinkPreviewOptions
+        await callback.message.answer(
+            f"👁 <b>Предпросмотр:</b>\n\n{text}",
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ПЕРЕКЛЮЧЕНИЕ ОРИГИНАЛ / AI
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.callback_query(F.data.startswith("toggle_original:"))
+async def cb_toggle_original(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    parts = callback.data.split(":")
+    draft_id = int(parts[1])
+    # state: '1' = сейчас показан оригинал, '0' = показана AI версия
+    currently_showing_original = len(parts) > 2 and parts[2] == "1"
+
+    result = await session.execute(
+        select(PostDraft).where(PostDraft.id == draft_id, PostDraft.project_id == project.id)
+    )
+    draft = result.scalar_one_or_none()
+    if not draft:
+        await callback.answer("Пост не найден", show_alert=True)
+        return
+
+    orig = draft.original_text or ""
+    ai = draft.rewritten_text or ""
+    has_media = bool(draft.media_url or draft.custom_media)
+
+    await callback.answer()
+
+    if currently_showing_original:
+        # Сейчас показан оригинал → переключаем на AI версию
+        text = ai or orig
+        kb = kb_moderation(draft_id, has_media=has_media, show_original=False)
+    else:
+        # Сейчас показана AI версия → переключаем на оригинал
+        text = f"📄 <b>Оригинал:</b>\n{orig[:3500]}"
+        kb = kb_moderation(draft_id, has_media=has_media, show_original=True)
+
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# AI СТИЛИ
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.callback_query(F.data.startswith("ai_style:"))
+async def cb_ai_style(callback: CallbackQuery):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    draft_id = int(callback.data.split(":")[1])
+    await callback.answer()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=kb_ai_styles(draft_id))
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("style_back:"))
+async def cb_style_back(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    draft_id = int(callback.data.split(":")[1])
+    result = await session.execute(
+        select(PostDraft).where(PostDraft.id == draft_id, PostDraft.project_id == project.id)
+    )
+    draft = result.scalar_one_or_none()
+    has_media = bool(draft.media_url or draft.custom_media) if draft else False
+    await callback.answer()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=kb_moderation(draft_id, has_media=has_media))
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("ai_regen:"))
+async def cb_ai_regen(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    parts = callback.data.split(":")
+    draft_id = int(parts[1])
+    style = parts[2] if len(parts) > 2 else "neutral"
+
+    result = await session.execute(
+        select(PostDraft).where(PostDraft.id == draft_id, PostDraft.project_id == project.id)
+    )
+    draft = result.scalar_one_or_none()
+    if not draft:
+        await callback.answer("Пост не найден", show_alert=True)
+        return
+
+    from app.services.ai_service import rewrite_post, STYLES
+    from app.services.parser_service import clean_post
+
+    style_name = STYLES.get(style, "Нейтральный")
+    await callback.answer(f"⏳ Генерирую в стиле «{style_name}»...")
+
+    orig = draft.original_text or ""
+    new_text = await rewrite_post(orig, style=style)
+
+    if not new_text:
+        await callback.message.answer("❌ AI недоступен. Проверь OPENAI_API_KEY.")
+        return
+
+    # Добавляем футер
+    source_name = None
+    if draft.source_id:
+        from sqlalchemy import func, select as sa_select
+        src = await session.get(Source, draft.source_id)
+        source_name = src.name if src else None
+
+    final = clean_post(new_text, source_name or "")
+    draft.rewritten_text = final
+    await session.commit()
+
+    has_media = bool(draft.media_url or draft.custom_media)
+    orig_preview = orig[:400] + ("..." if len(orig) > 400 else "")
+    ai_preview = final[:2000] + ("..." if len(final) > 2000 else "")
+
+    new_msg = (
+        f"🎨 <b>Стиль: {style_name}</b>\n\n"
+        f"📄 <b>Оригинал:</b>\n<i>{orig_preview}</i>\n\n"
+        f"🤖 <b>AI версия:</b>\n{ai_preview}"
+    )
+
+    try:
+        await callback.message.edit_text(new_msg, reply_markup=kb_moderation(draft_id, has_media=has_media))
+    except Exception:
+        await callback.message.answer(new_msg, reply_markup=kb_moderation(draft_id, has_media=has_media))
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 📡 МОИ ИСТОЧНИКИ
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.message(F.text == "📡 Мои источники")
+async def show_my_sources(message: Message, session: AsyncSession, user: User, project: Project):
+    if not _has_access(user):
+        await message.answer(_no_access_msg())
+        return
+
+    result = await session.execute(
+        select(Source).where(Source.project_id == project.id).order_by(Source.created_at.desc())
+    )
+    sources = list(result.scalars().all())
+
+    if not sources:
+        await message.answer(
+            "📡 <b>Источники не добавлены</b>\n\n"
+            "Нажми ➕ <b>Добавить источник</b> чтобы начать парсинг."
+        )
+        return
+
+    limits = PLAN_LIMITS[user.subscription_plan]
+    status_emoji = {SourceStatus.ACTIVE: "✅", SourceStatus.PAUSED: "⏸", SourceStatus.ERROR: "❌"}
+    can_assign = user.subscription_plan in (SubscriptionPlan.PRO, SubscriptionPlan.BUSINESS)
+
+    await message.answer(f"📡 <b>Источники ({len(sources)}/{limits['max_sources']}):</b>")
+
+    for source in sources:
+        emoji = status_emoji.get(source.status, "•")
+        collected = source.total_collected or 0
+        tch = _get_source_channels(source)
+        channel_text = ", ".join(tch) if tch else "📡 все каналы"
+
+        buttons = []
+        if can_assign:
+            buttons.append([InlineKeyboardButton(
+                text="🔀 Настроить каналы",
+                callback_data=f"reassign_source:{source.id}"
+            )])
+        # Кнопка AI стиля — показываем текущий стиль/промпт
+        ai_label = "🤖 AI стиль"
+        if source.custom_prompt:
+            ai_label = "🤖 AI: свой промпт ✏️"
+        elif source.default_style:
+            from app.services.ai_service import STYLES
+            ai_label = f"🤖 AI: {STYLES.get(source.default_style, source.default_style)}"
+        buttons.append([InlineKeyboardButton(
+            text=ai_label,
+            callback_data=f"source_ai:{source.id}"
+        )])
+        buttons.append([InlineKeyboardButton(
+            text="🗑 Удалить источник",
+            callback_data=f"del_source:{source.id}"
+        )])
+
+        await message.answer(
+            f"{emoji} <b>{source.name}</b>\n"
+            f"🔗 <code>{source.source_url}</code>\n"
+            f"📥 Собрано: {collected} постов\n"
+            f"➡️ Публикация: {channel_text}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        )
+
+
+@router.callback_query(F.data.startswith("del_source:"))
+async def cb_delete_source(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    source_id = int(callback.data.split(":")[1])
+    result = await session.execute(
+        select(Source).where(Source.id == source_id, Source.project_id == project.id)
+    )
+    source = result.scalar_one_or_none()
+    if not source:
+        await callback.answer("Источник не найден", show_alert=True)
+        return
+    name = source.name
+    await session.delete(source)
+    await session.commit()
+    await callback.answer("🗑 Источник удалён", show_alert=True)
+    try:
+        await callback.message.edit_text(f"🗑 <b>{name}</b> — удалён")
+    except Exception:
+        pass
+
+
+# ── AI стиль источника ──
+@router.callback_query(F.data.startswith("source_ai:"))
+async def cb_source_ai(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    source_id = int(callback.data.split(":")[1])
+    result = await session.execute(
+        select(Source).where(Source.id == source_id, Source.project_id == project.id)
+    )
+    source = result.scalar_one_or_none()
+    if not source:
+        await callback.answer("Источник не найден", show_alert=True)
+        return
+
+    from app.services.ai_service import STYLES
+    current = ""
+    if source.custom_prompt:
+        current = f"\n\n<i>Сейчас: свой промпт</i>\n<code>{source.custom_prompt[:100]}...</code>" if len(source.custom_prompt) > 100 else f"\n\n<i>Сейчас: свой промпт</i>\n<code>{source.custom_prompt}</code>"
+    elif source.default_style:
+        current = f"\n\n<i>Сейчас: {STYLES.get(source.default_style, source.default_style)}</i>"
+    else:
+        current = "\n\n<i>Сейчас: автоматически (новостной / перевод)</i>"
+
+    # Клавиатура выбора стиля
+    style_buttons = [
+        [InlineKeyboardButton(text=f"{'✅ ' if source.default_style == k and not source.custom_prompt else ''}{v}",
+                              callback_data=f"src_set_style:{source_id}:{k}")]
+        for k, v in STYLES.items()
+    ]
+    style_buttons.append([InlineKeyboardButton(text="✏️ Свой промпт", callback_data=f"src_custom_prompt:{source_id}")])
+    if source.custom_prompt or source.default_style:
+        style_buttons.append([InlineKeyboardButton(text="🔄 Сбросить (авто)", callback_data=f"src_reset_ai:{source_id}")])
+
+    await callback.answer()
+    await callback.message.answer(
+        f"🤖 <b>AI стиль для {source.name}</b>{current}\n\n"
+        f"Выбери стандартный стиль или задай свой промпт:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=style_buttons)
+    )
+
+
+@router.callback_query(F.data.startswith("src_set_style:"))
+async def cb_src_set_style(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    _, source_id, style = callback.data.split(":")
+    result = await session.execute(
+        select(Source).where(Source.id == int(source_id), Source.project_id == project.id)
+    )
+    source = result.scalar_one_or_none()
+    if not source:
+        await callback.answer("Источник не найден", show_alert=True)
+        return
+    from app.services.ai_service import STYLES
+    source.default_style = style
+    source.custom_prompt = None  # сбрасываем кастомный промпт
+    await session.commit()
+    await callback.answer(f"✅ Стиль: {STYLES.get(style, style)}", show_alert=True)
+    try:
+        await callback.message.edit_text(f"✅ <b>{source.name}</b> — стиль AI: <b>{STYLES.get(style, style)}</b>")
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("src_custom_prompt:"))
+async def cb_src_custom_prompt(callback: CallbackQuery, state: FSMContext, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    source_id = int(callback.data.split(":")[1])
+    result = await session.execute(
+        select(Source).where(Source.id == source_id, Source.project_id == project.id)
+    )
+    source = result.scalar_one_or_none()
+    if not source:
+        await callback.answer("Источник не найден", show_alert=True)
+        return
+    await state.update_data(source_id=source_id)
+    await state.set_state(SourceAIState.waiting_prompt)
+    await callback.answer()
+    current = f"\n\n<i>Текущий промпт:</i>\n<code>{source.custom_prompt}</code>" if source.custom_prompt else ""
+    await callback.message.answer(
+        f"✏️ <b>Свой промпт для {source.name}</b>{current}\n\n"
+        f"Напиши инструкцию для AI — как обрабатывать посты из этого источника.\n\n"
+        f"<i>Пример: «Перепиши в стиле крипто-аналитика. Используй технические термины. "
+        f"Добавляй прогнозы цен. Структура: заголовок → анализ → вывод.»</i>\n\n"
+        f"Или /cancel для отмены."
+    )
+
+
+@router.message(SourceAIState.waiting_prompt, F.text)
+async def process_source_prompt(message: Message, state: FSMContext, session: AsyncSession, project: Project):
+    if message.text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+    # Проверяем что это не кнопка меню
+    menu_buttons = ["📝 Очередь постов", "📢 Мои каналы", "📊 Аналитика",
+                    "👤 Профиль", "ℹ️ Помощь", "📡 Мои источники", "➕ Добавить источник"]
+    if message.text in menu_buttons:
+        await state.clear()
+        await message.answer("❌ Ввод промпта отменён.")
+        return
+
+    prompt = (message.text or "").strip()
+    if len(prompt) < 10:
+        await message.answer("⚠️ Промпт слишком короткий. Напиши подробнее или /cancel для отмены.")
+        return
+    if len(prompt) > 1000:
+        await message.answer("⚠️ Промпт слишком длинный (максимум 1000 символов). Сократи или /cancel.")
+        return
+
+    data = await state.get_data()
+    source_id = data.get("source_id")
+    result = await session.execute(
+        select(Source).where(Source.id == source_id, Source.project_id == project.id)
+    )
+    source = result.scalar_one_or_none()
+    if not source:
+        await state.clear()
+        await message.answer("❌ Источник не найден.")
+        return
+
+    source.custom_prompt = prompt
+    source.default_style = None  # кастомный промпт перекрывает стиль
+    await session.commit()
+    await state.clear()
+    await message.answer(
+        f"✅ <b>Промпт сохранён для {source.name}</b>\n\n"
+        f"<code>{prompt[:300]}</code>\n\n"
+        f"AI будет использовать этот промпт при обработке новых постов."
+    )
+
+
+@router.callback_query(F.data.startswith("src_reset_ai:"))
+async def cb_src_reset_ai(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    source_id = int(callback.data.split(":")[1])
+    result = await session.execute(
+        select(Source).where(Source.id == source_id, Source.project_id == project.id)
+    )
+    source = result.scalar_one_or_none()
+    if not source:
+        await callback.answer("Источник не найден", show_alert=True)
+        return
+    source.custom_prompt = None
+    source.default_style = None
+    await session.commit()
+    await callback.answer("🔄 AI стиль сброшен (авто)", show_alert=True)
+    try:
+        await callback.message.edit_text(f"🔄 <b>{source.name}</b> — AI стиль сброшен, будет определяться автоматически.")
+    except Exception:
+        pass
+
+
+# ── Открыть чекбоксы для смены каналов существующего источника ──
+@router.callback_query(F.data.startswith("reassign_source:"))
+async def cb_reassign_source(
+    callback: CallbackQuery, session: AsyncSession, project: Project, user: User
+):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    source_id = int(callback.data.split(":")[1])
+
+    if user.subscription_plan not in (SubscriptionPlan.PRO, SubscriptionPlan.BUSINESS):
+        await callback.answer("⛔ Доступно только на плане Про и Безлимит", show_alert=True)
+        return
+
+    result = await session.execute(
+        select(Source).where(Source.id == source_id, Source.project_id == project.id)
+    )
+    source = result.scalar_one_or_none()
+    if not source:
+        await callback.answer("Источник не найден", show_alert=True)
+        return
+
+    all_ch = _get_project_channels(project)
+    if len(all_ch) <= 1:
+        await callback.answer("У вас только один канал", show_alert=True)
+        return
+
+    sel = _get_source_channels(source)
+    kb = _build_channel_kb(all_ch, sel, source_id, prefix="edit_src_ch")
+    await callback.answer()
+    await callback.message.answer(
+        f"🔀 <b>{source.name}</b> — выбери каналы для публикации:\n"
+        f"<i>Нажимай на каналы, потом 💾 Сохранить</i>",
+        reply_markup=kb,
+    )
+
+
+# ── Тоггл чекбокса для существующего источника ──
+@router.callback_query(F.data.startswith("edit_src_ch:toggle:"))
+async def cb_edit_src_toggle(
+    callback: CallbackQuery, session: AsyncSession, project: Project
+):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    parts = callback.data.split(":", 3)
+    source_id = int(parts[2])
+    ch = parts[3]
+
+    result = await session.execute(
+        select(Source).where(Source.id == source_id, Source.project_id == project.id)
+    )
+    source = result.scalar_one_or_none()
+    if not source:
+        await callback.answer("Источник не найден", show_alert=True)
+        return
+
+    sel = _get_source_channels(source)
+    if ch in sel:
+        sel.remove(ch)
+    else:
+        sel.append(ch)
+
+    source.target_channels = json.dumps(sel) if sel else None
+    await session.commit()
+
+    all_ch = _get_project_channels(project)
+    await callback.message.edit_reply_markup(
+        reply_markup=_build_channel_kb(all_ch, sel, source_id, prefix="edit_src_ch")
+    )
+    await callback.answer()
+
+
+# ── Выбрать все каналы для существующего источника ──
+@router.callback_query(F.data.startswith("edit_src_ch:all:"))
+async def cb_edit_src_all(
+    callback: CallbackQuery, session: AsyncSession, project: Project
+):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    source_id = int(callback.data.split(":")[2])
+    result = await session.execute(
+        select(Source).where(Source.id == source_id, Source.project_id == project.id)
+    )
+    source = result.scalar_one_or_none()
+    if not source:
+        await callback.answer("Источник не найден", show_alert=True)
+        return
+
+    all_ch = _get_project_channels(project)
+    source.target_channels = json.dumps(all_ch)
+    await session.commit()
+
+    await callback.message.edit_reply_markup(
+        reply_markup=_build_channel_kb(all_ch, all_ch, source_id, prefix="edit_src_ch")
+    )
+    await callback.answer("✅ Выбраны все каналы")
+
+
+# ── Сохранить выбор каналов для существующего источника ──
+@router.callback_query(F.data.startswith("edit_src_ch:save:"))
+async def cb_edit_src_save(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    source_id = int(callback.data.split(":")[2])
+    result = await session.execute(
+        select(Source).where(Source.id == source_id, Source.project_id == project.id)
+    )
+    source = result.scalar_one_or_none()
+    if not source:
+        await callback.answer("Источник не найден", show_alert=True)
+        return
+
+    sel = _get_source_channels(source)
+    if not sel:
+        await callback.answer("⚠️ Выбери хотя бы один канал", show_alert=True)
+        return
+
+    channel_text = ", ".join(sel)
+    await callback.answer(f"✅ Сохранено", show_alert=True)
+    try:
+        await callback.message.edit_text(
+            f"✅ <b>{source.name}</b> теперь публикует в:\n{channel_text}"
+        )
+    except Exception:
+        pass

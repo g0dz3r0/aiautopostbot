@@ -1,0 +1,530 @@
+"""
+Parser Service — парсинг Telegram каналов через t.me/s/channel (RSS/HTML).
+Запускается по расписанию каждые 10 минут.
+"""
+import asyncio
+import hashlib
+import logging
+import re
+from datetime import datetime, timezone
+from typing import Optional
+
+import aiohttp
+from bs4 import BeautifulSoup
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.db.models import PostDraft, PostStatus, Project, Source, SourceStatus, SourceType
+from app.services.ai_service import rewrite_post
+
+
+def _channel_to_url(source_url: str) -> str:
+    url = source_url.strip()
+    url = url.replace("https://t.me/", "").replace("http://t.me/", "").replace("@", "")
+    channel = url.split("/")[0]
+    return f"https://t.me/s/{channel}"
+
+
+# Twitter API v2 endpoint
+_TWITTER_API_URL = "https://api.twitter.com/2"
+
+
+def _twitter_to_username(source_url: str) -> str:
+    """Извлекает username из twitter/x ссылки или @username."""
+    url = source_url.strip()
+    for prefix in ["https://twitter.com/", "https://x.com/", "http://twitter.com/", "http://x.com/"]:
+        if url.startswith(prefix):
+            return url[len(prefix):].split("/")[0].split("?")[0]
+    if url.startswith("@"):
+        return url[1:]
+    return url
+
+
+async def fetch_twitter_posts(http_session: aiohttp.ClientSession, source_url: str, limit: int = 10) -> list[dict]:
+    """Парсит твиты через Twitter API v2."""
+    from app.config.settings import settings
+    logger = logging.getLogger(__name__)
+
+    bearer = settings.twitter_bearer_token
+    if not bearer:
+        logger.warning("Twitter Bearer Token not set — skipping Twitter source")
+        return []
+
+    username = _twitter_to_username(source_url)
+    headers = {"Authorization": f"Bearer {bearer}"}
+
+    try:
+        # 1. Получаем user_id по username
+        async with http_session.get(
+            f"{_TWITTER_API_URL}/users/by/username/{username}",
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=10),
+        ) as resp:
+            if resp.status == 401:
+                logger.error("Twitter API: invalid Bearer Token")
+                return []
+            if resp.status == 404:
+                logger.warning(f"Twitter API: user @{username} not found")
+                return []
+            if resp.status != 200:
+                logger.warning(f"Twitter API: users/by returned {resp.status}")
+                return []
+            data = await resp.json()
+            user_id = data.get("data", {}).get("id")
+            if not user_id:
+                logger.warning(f"Twitter API: no user_id for @{username}")
+                return []
+
+        # 2. Получаем твиты
+        params: dict[str, str | int] = {
+            "max_results": max(5, min(limit, 10)),  # free tier: min=5, max=10
+            "tweet.fields": "created_at,text",
+            "exclude": "retweets,replies",
+        }
+        async with http_session.get(
+            f"{_TWITTER_API_URL}/users/{user_id}/tweets",
+            headers=headers,
+            params=params,
+            timeout=aiohttp.ClientTimeout(total=10),
+        ) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                logger.warning(f"Twitter API: tweets returned {resp.status}: {body[:200]}")
+                return []
+            data = await resp.json()
+
+    except Exception as e:
+        logger.error(f"Twitter API error for @{username}: {e}")
+        return []
+
+    tweets = data.get("data", [])
+    if not tweets:
+        logger.info(f"Twitter @{username}: no tweets returned")
+        return []
+
+    logger.info(f"Twitter API: got {len(tweets)} tweets for @{username}")
+
+    posts = []
+    for tweet in tweets:
+        text = tweet.get("text", "").strip()
+        if not text or len(text) < 15:
+            continue
+        # Убираем t.co ссылки
+        text = re.sub(r"https://t\.co/\S+", "", text).strip()
+        if not text:
+            continue
+
+        tweet_id = tweet.get("id", text[:50])
+        created_at = tweet.get("created_at")
+        post_date = None
+        if created_at:
+            try:
+                post_date = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+            except Exception:
+                pass
+
+        posts.append({
+            "text": text,
+            "hash": _text_hash(text),  # хэш от текста для совпадения с existing_hashes
+            "tweet_id": tweet_id,      # сохраняем id для отладки
+            "date": post_date,
+            "media_url": None,
+            "media_type": None,
+        })
+
+    return posts
+
+
+def _text_hash(text: str) -> str:
+    return hashlib.md5(text.encode()).hexdigest()
+
+
+# Расширенный список рекламных ключевых слов
+_AD_KEYWORDS = [
+    # Подписки и каналы
+    "подписывайся", "подписаться", "подписывайтесь",
+    "наш канал", "наши каналы", "наш чат", "наш сайт",
+    "наша группа", "наш telegram", "наш телеграм",
+    "переходи в канал", "переходите в канал",
+    "вступай", "вступайте", "присоединяйся", "присоединяйтесь",
+    "читайте также", "читайте нас", "читайте больше", "читать полностью",
+    "больше новостей", "больше материалов", "больше на сайте",
+    "следите за нами", "следите за обновлениями",
+    # Реклама
+    "реклама", "рекл.", "рекл:", "на правах рекламы",
+    "партнёрский материал", "партнерский материал",
+    "спонсор", "sponsored by", "при поддержке",
+    "промокод", "promo", "скидка", "акция", "распродажа",
+    "закажи сейчас", "заказать сейчас",
+    # Репосты и ссылки
+    "via @", "by @", "перепост", "репост",
+    "продолжение по ссылке", "читать далее",
+    "подробнее:", "подробности:", "ссылка в био", "ссылка в шапке",
+    # Прочее
+    "донат", "поддержи канал", "поддержать канал",
+    "поставь лайк", "поделись", "сохрани себе",
+]
+
+# Рекламные хэштеги
+_AD_HASHTAGS = re.compile(
+    r"#(ad|ads|реклама|reklama|sponsor|sponsored|партнер|partner|epicpartner|"
+    r"promotion|promo|adv|advertisement)\b",
+    re.IGNORECASE
+)
+
+# Сторонние домены (не t.me) в строке — признак рекламы
+_EXTERNAL_DOMAIN = re.compile(r"https?://(?!t\.me)[^\s]+\.[a-z]{2,}|(?<!\w)(?!t\.me)\w[\w\-]+\.(com|io|net|org|app|bet|ru|co)\b", re.IGNORECASE)
+
+# Минимальное кол-во слов в посте после чистки
+_MIN_WORDS = 5
+
+def _is_mostly_ad(original: str, cleaned: str) -> bool:
+    """Возвращает True если пост на 70%+ состоял из рекламы."""
+    orig_words = len(original.split())
+    clean_words = len(cleaned.split())
+    if orig_words == 0:
+        return True
+    # Если после чистки осталось меньше 30% от оригинала — это рекламный пост
+    if clean_words / orig_words < 0.30:
+        return True
+    # Если после чистки меньше MIN_WORDS слов — слишком короткий
+    if clean_words < _MIN_WORDS:
+        return True
+    return False
+
+def _detect_language(text: str) -> str:
+    """Простой детектор языка по символам."""
+    cyrillic = sum(1 for c in text if '\u0400' <= c <= '\u04ff')
+    latin = sum(1 for c in text if 'a' <= c.lower() <= 'z')
+    total = cyrillic + latin
+    if total == 0:
+        return 'ru'
+    return 'ru' if cyrillic / total > 0.3 else 'en'
+
+
+
+def clean_post(text: str, source_name: str = "", footer_template: str = "") -> str:
+    """Убирает рекламу, @mentions, t.me ссылки. Добавляет футер и источник."""
+    if not text:
+        return text
+
+    lines = text.split("\n")
+    cleaned_lines = []
+
+    for line in lines:
+        stripped = line.strip()
+
+        if not stripped:
+            cleaned_lines.append("")
+            continue
+
+        low = stripped.lower()
+        is_ad = False
+
+        # Строка — только @mention
+        if re.fullmatch(r"@\w+", stripped):
+            is_ad = True
+        # Строка — только ссылка
+        elif re.fullmatch(r"https?://\S+", stripped):
+            is_ad = True
+        # Строка — только t.me ссылка
+        elif re.fullmatch(r"t\.me/\S+", stripped):
+            is_ad = True
+        # Строка — «— @channel» или «• @channel»
+        elif re.match(r"^[•\-–—]\s*@\w+", stripped):
+            is_ad = True
+        # Строка содержит только хэштеги (#AD #EpicPartner)
+        elif re.fullmatch(r"(#\w+\s*)+", stripped):
+            is_ad = True
+        # Строка содержит рекламный хэштег (#AD, #реклама)
+        elif _AD_HASHTAGS.search(stripped):
+            is_ad = True
+        # Строка содержит внешний домен (не t.me) — реклама сторонних сайтов
+        elif _EXTERNAL_DOMAIN.search(stripped):
+            is_ad = True
+        # Строка содержит рекламное ключевое слово
+        elif any(kw in low for kw in _AD_KEYWORDS):
+            is_ad = True
+
+        if is_ad:
+            continue
+
+        # Убираем inline t.me ссылки и @mentions внутри строки
+        cleaned = re.sub(r"\s*https?://t\.me/\S+", "", line)
+        cleaned = re.sub(r"\s*t\.me/\S+", "", cleaned)
+        cleaned = re.sub(r"\s+@\w+\s*$", "", cleaned)   # @mention в конце
+        cleaned = re.sub(r"^\s*@\w+\s+", "", cleaned)   # @mention в начале
+
+        if cleaned.strip():
+            cleaned_lines.append(cleaned)
+
+    # Убираем пустые строки в начале и конце
+    while cleaned_lines and not cleaned_lines[-1].strip():
+        cleaned_lines.pop()
+    while cleaned_lines and not cleaned_lines[0].strip():
+        cleaned_lines.pop(0)
+
+    # Убираем тройные+ переносы строк
+    result = "\n".join(cleaned_lines)
+    result = re.sub(r"\n{3,}", "\n\n", result)
+
+    # Убираем строки-голосовалки: «❤️ - да», «👎 - нет» и т.п.
+    result = re.sub(
+        r"(?m)^(?:[\U0001F000-\U0001FFFF]|[\u2600-\u27BF]|[\u2300-\u23FF]|\u2764\uFE0F?)\s*[-\u2013\u2014]\s*.{1,80}$\n?",
+        "", result
+    )
+    result = re.sub(r"\n{3,}", "\n\n", result)
+
+    # Футер
+    if footer_template:
+        # Кастомный футер — подставляем {source} если есть
+        custom = footer_template.replace("{source}", source_name) if source_name else footer_template.replace(" | 📌 Источник: {source}", "").replace("📌 Источник: {source}", "")
+        result += f"\n\n{custom}"
+    else:
+        # Дефолтный футер
+        result += (
+            "\n\n"
+            '\u2b50\ufe0f <a href="https://t.me/example_bot">\u041a\u0443\u043f\u0438\u0442\u044c \u0437\u0432\u0435\u0437\u0434\u044b</a> | '
+            '\U0001f4ac <a href="https://t.me/+XX3DnodYZp85YzEy">\u0427\u0430\u0442</a>'
+        )
+        if source_name:
+            result += f"\n\U0001f4cc \u0418\u0441\u0442\u043e\u0447\u043d\u0438\u043a: {source_name}"
+
+    return result.strip()
+
+
+async def fetch_channel_posts(session: aiohttp.ClientSession, source_url: str, limit: int = 20) -> list[dict]:
+    url = _channel_to_url(source_url)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept-Language": "ru-RU,ru;q=0.9",
+    }
+    try:
+        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            if resp.status != 200:
+                return []
+            html = await resp.text()
+    except Exception as e:
+        logging.getLogger(__name__).error(f"Fetch error {url}: {e}")
+        return []
+
+    soup = BeautifulSoup(html, "html.parser")
+    messages = soup.find_all("div", class_="tgme_widget_message", limit=limit)
+
+    posts = []
+    for msg in messages:
+        text_div = msg.find("div", class_="tgme_widget_message_text")
+        if not text_div:
+            continue
+
+        for br in text_div.find_all("br"):
+            br.replace_with(" ")
+
+        text = text_div.get_text(" ", strip=True)
+        text = re.sub(r" {2,}", " ", text)
+        text = text.strip()
+
+        if not text or len(text) < 20:
+            continue
+
+        date_tag = msg.find("time")
+        post_date = None
+        if date_tag and date_tag.get("datetime"):
+            try:
+                post_date = datetime.fromisoformat(date_tag["datetime"])
+            except Exception:
+                pass
+
+        post_id = msg.get("data-post", "")
+
+        media_url = None
+        media_type = None
+
+        photo_div = msg.find("a", class_="tgme_widget_message_photo_wrap")
+        if photo_div:
+            style = photo_div.get("style", "")
+            match = re.search(r"url\(['\"]?(https?://[^'\")\s]+)['\"]?\)", style)
+            if match:
+                media_url = match.group(1)
+                media_type = "photo"
+
+        if not media_url:
+            video_tag = msg.find("video")
+            if video_tag and video_tag.get("src"):
+                media_url = video_tag["src"]
+                media_type = "video"
+
+        posts.append({
+            "text": text,
+            "date": post_date,
+            "post_id": post_id,
+            "hash": _text_hash(text),
+            "media_url": media_url,
+            "media_type": media_type,
+        })
+
+    return posts
+
+
+async def parse_source(
+    db_session: AsyncSession,
+    source: Source,
+    http_session: aiohttp.ClientSession,
+    is_initial: bool = False,
+) -> int:
+    if source.source_type not in (SourceType.TELEGRAM, SourceType.TWITTER):
+        return 0
+
+    limit = 20 if is_initial else 5
+
+    if source.source_type == SourceType.TWITTER:
+        posts = await fetch_twitter_posts(http_session, source.source_url, limit=limit)
+    else:
+        posts = await fetch_channel_posts(http_session, source.source_url, limit=limit)
+
+    if not posts:
+        return 0
+
+    existing_result = await db_session.execute(
+        select(PostDraft.original_text).where(PostDraft.source_id == source.id)
+    )
+    existing_texts = {row[0] for row in existing_result.fetchall() if row[0]}
+    existing_hashes = {_text_hash(t) for t in existing_texts}
+
+    new_count = 0
+    for post in posts:
+        if post["hash"] in existing_hashes:
+            continue
+
+        base_text = post["text"]
+
+        # Определяем язык оригинала
+        lang = _detect_language(base_text)
+
+        # Стиль: кастомный из источника → дефолтный из источника → авто по языку
+        if source.default_style:
+            default_style = source.default_style
+        else:
+            default_style = "translate" if lang == "en" else "news"
+
+        # Кастомный промпт источника (если задан)
+        custom_prompt = source.custom_prompt or None
+
+        ai_text = await rewrite_post(base_text, style=default_style, custom_prompt=custom_prompt)
+
+        # Нормализуем переносы в AI тексте
+        if ai_text:
+            # Убираем 3+ переносов → двойной
+            ai_text = re.sub(r"\n{3,}", "\n\n", ai_text)
+            # Убираем одиночные переносы внутри абзаца (не между абзацами)
+            # Логика: одиночный \n между двумя непустыми строками → пробел
+            ai_text = re.sub(r"(?<!\n)\n(?!\n)(?![\n•\-–—✅❌⚡🔥📌⭐])", " ", ai_text)
+            # После замены убираем лишние пробелы
+            ai_text = re.sub(r" {2,}", " ", ai_text)
+            ai_text = ai_text.strip()
+
+        # Получаем футер канала если есть
+        footer = ""
+        if source.target_channels:
+            try:
+                import json as _j
+                tch = _j.loads(source.target_channels)
+                # Берём первый канал источника для футера
+                first_channel = tch[0] if tch else None
+            except Exception:
+                first_channel = None
+        else:
+            first_channel = None
+
+        if first_channel:
+            # Загружаем футер проекта
+            proj_result = await db_session.execute(
+                select(Project).where(Project.id == source.project_id)
+            )
+            proj = proj_result.scalar_one_or_none()
+            if proj and proj.channel_footers:
+                try:
+                    import json as _j2
+                    footers = _j2.loads(proj.channel_footers)
+                    footer = footers.get(first_channel, "")
+                except Exception:
+                    footer = ""
+
+        final_text = clean_post(ai_text if ai_text else base_text, source.name, footer_template=footer)
+
+        # Детектор рекламного поста — пропускаем если пост почти весь реклама
+        content_only = final_text.split("\n\n")[0] if "\n\n" in final_text else final_text
+        if _is_mostly_ad(base_text, content_only):
+            logging.getLogger(__name__).info(f"Source {source.name}: skipped ad post ({len(base_text.split())}w -> {len(content_only.split())}w)")
+            continue
+
+        draft = PostDraft(
+            project_id=source.project_id,
+            source_id=source.id,
+            original_text=post["text"],
+            rewritten_text=final_text,
+            media_url=post.get("media_url"),
+            media_type=post.get("media_type"),
+            status=PostStatus.PENDING_APPROVAL,
+        )
+        db_session.add(draft)
+        existing_hashes.add(post["hash"])
+        new_count += 1
+
+    if new_count > 0:
+        source.total_collected = (source.total_collected or 0) + new_count
+        await db_session.commit()
+        logging.getLogger(__name__).info(f"Source {source.name}: +{new_count} new posts")
+
+    return new_count
+
+
+async def run_parser(session_factory: async_sessionmaker, bot=None, admin_ids: Optional[list[int]] = None) -> None:
+    logger = logging.getLogger(__name__)
+    logger.info("Parser started")
+    async with session_factory() as db_session:
+        result = await db_session.execute(
+            select(Source).where(Source.status == SourceStatus.ACTIVE)
+        )
+        sources = list(result.scalars().all())
+
+    if not sources:
+        return
+
+    total_new = 0
+    async with aiohttp.ClientSession() as http_session:
+        for source in sources:
+            async with session_factory() as db_session:
+                result = await db_session.execute(select(Source).where(Source.id == source.id))
+                fresh_source = result.scalar_one_or_none()
+                if not fresh_source:
+                    continue
+                try:
+                    count = await parse_source(db_session, fresh_source, http_session)
+                    if count:
+                        total_new += count
+                    elif fresh_source.source_type == SourceType.TWITTER:
+                        logger.info(f"Twitter {fresh_source.name}: 0 posts (nitter returned nothing)")
+                except Exception as e:
+                    logger.error(f"Error parsing {source.name} ({source.source_type}): {e}", exc_info=True)
+            await asyncio.sleep(2)
+
+    if total_new > 0 and bot and admin_ids:
+        for admin_id in admin_ids:
+            try:
+                await bot.send_message(
+                    admin_id,
+                    f"\U0001f514 <b>{total_new} \u043d\u043e\u0432\u044b\u0445 \u043f\u043e\u0441\u0442\u043e\u0432</b> \u0432 \u043e\u0447\u0435\u0440\u0435\u0434\u0438 \u043d\u0430 \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0443"
+                )
+            except Exception as e:
+                logger.error(f"Notify failed: {e}")
+
+
+async def initial_parse_source(source_id: int, session_factory: async_sessionmaker) -> int:
+    async with session_factory() as db_session:
+        result = await db_session.execute(select(Source).where(Source.id == source_id))
+        source = result.scalar_one_or_none()
+        if not source:
+            return 0
+        async with aiohttp.ClientSession() as http_session:
+            return await parse_source(db_session, source, http_session, is_initial=True)

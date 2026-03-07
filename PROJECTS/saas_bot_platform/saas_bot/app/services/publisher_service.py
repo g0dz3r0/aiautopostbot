@@ -1,0 +1,238 @@
+"""Publisher Service — публикация одобренных постов в Telegram каналы."""
+import json
+import logging
+from datetime import datetime, timezone
+
+import aiohttp
+from aiogram import Bot
+from aiogram.types import BufferedInputFile, LinkPreviewOptions
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.db.models import PostDraft, PostStatus, Project, SubscriptionPlan
+from app.services.image_service import process_image
+
+logger = logging.getLogger(__name__)
+
+
+def _get_channels(project: Project) -> list[str]:
+    if not project.telegram_channel_id:
+        return []
+    try:
+        channels = json.loads(project.telegram_channel_id)
+        if isinstance(channels, str):
+            return [channels]
+        return channels if isinstance(channels, list) else []
+    except Exception:
+        return [project.telegram_channel_id]
+
+
+async def _download_media(url: str) -> bytes | None:
+    """Скачивает медиа по URL. Возвращает bytes или None."""
+    try:
+        async with aiohttp.ClientSession() as http:
+            async with http.get(
+                url,
+                timeout=aiohttp.ClientTimeout(total=20),
+                headers={"User-Agent": "Mozilla/5.0"},
+            ) as resp:
+                if resp.status == 200:
+                    return await resp.read()
+                logger.warning(f"Media download {resp.status}: {url[:80]}")
+    except Exception as e:
+        logger.error(f"Media download failed: {e}")
+    return None
+
+
+async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> bool:
+    """Публикует один пост во все каналы проекта (или в target_channel источника)."""
+    result = await session.execute(
+        select(Project).where(Project.id == draft.project_id)
+    )
+    project = result.scalar_one_or_none()
+    if not project:
+        return False
+
+    # Если у источника заданы target_channels — публикуем только туда
+    # Иначе — во все каналы проекта
+    if draft.source_id:
+        from app.db.models import Source
+        import json as _j
+        source = await session.get(Source, draft.source_id)
+        if source and source.target_channels:
+            try:
+                tch = _j.loads(source.target_channels)
+                channels = tch if isinstance(tch, list) and tch else _get_channels(project)
+            except Exception:
+                channels = _get_channels(project)
+        else:
+            channels = _get_channels(project)
+    else:
+        channels = _get_channels(project)
+
+    if not channels:
+        logger.warning(f"No channels for project {project.id}")
+        return False
+
+    text = draft.rewritten_text or draft.original_text or ""
+    if not text:
+        return False
+
+    # Загружаем футеры каналов проекта
+    import json as _j
+    footers = {}
+    if project.channel_footers:
+        try:
+            footers = _j.loads(project.channel_footers)
+        except Exception:
+            pass
+
+    # Определяем источник медиа
+    media_source = draft.custom_media or draft.media_url
+    media_type = draft.media_type or "photo"
+
+    # Скачиваем медиа один раз; watermark применяем per-channel внутри цикла
+    raw_media_bytes = None
+    media_file_id = None
+    if media_source:
+        if media_source.startswith("http"):
+            raw_media_bytes = await _download_media(media_source)
+            if not raw_media_bytes:
+                logger.warning(f"Could not download media, sending text only")
+        else:
+            media_file_id = media_source  # file_id Telegram
+
+    # Загружаем watermarks каналов
+    import json as _wj
+    channel_watermarks = {}
+    if project.channel_watermarks:
+        try:
+            channel_watermarks = _wj.loads(project.channel_watermarks)
+        except Exception:
+            pass
+
+    success = False
+    for channel in channels:
+        try:
+            # Проверяем дневной лимит на канал
+            from app.db.models import User as _User
+            from app.services.subscription_service import PLAN_LIMITS
+            from datetime import date
+            user_result = await session.execute(
+                select(_User).where(_User.id == project.user_id)
+            )
+            proj_user = user_result.scalar_one_or_none()
+            if proj_user:
+                daily_limit = PLAN_LIMITS.get(proj_user.subscription_plan, PLAN_LIMITS[SubscriptionPlan.FREE]).get("max_posts_per_day_per_channel", 9999)
+                if daily_limit < 9999:
+                    today_start = datetime.combine(date.today(), datetime.min.time()).replace(tzinfo=timezone.utc)
+                    from app.db.models import PostDraft as _PD, PostStatus as _PS
+                    count_result = await session.execute(
+                        select(func.count()).where(
+                            _PD.project_id == project.id,
+                            _PD.status == _PS.PUBLISHED,
+                            _PD.published_to_channel == channel,
+                            _PD.created_at >= today_start,
+                        )
+                    )
+                    published_today = count_result.scalar() or 0
+                    if published_today >= daily_limit:
+                        logger.info(f"Daily limit {daily_limit} reached for channel {channel}, skipping")
+                        continue
+            # Применяем футер канала если есть
+            if footers.get(channel):
+                from app.services.parser_service import clean_post
+                source_name = ""
+                if draft.source_id:
+                    from app.db.models import Source as _Src
+                    src = await session.get(_Src, draft.source_id)
+                    source_name = src.name if src else ""
+                base = (draft.rewritten_text or draft.original_text or "").strip()
+                import re as _re
+                base_clean = _re.sub(r'\n\n[⭐📌💬].+$', '', base, flags=_re.DOTALL).strip()
+                if base_clean == base.strip():
+                    parts = base_clean.split('\n\n')
+                    if len(parts) > 1:
+                        base_clean = '\n\n'.join(parts[:-1]).strip()
+                channel_footer = footers[channel].replace("{source}", source_name)
+                channel_text = f"{base_clean}\n\n{channel_footer}"
+            else:
+                channel_text = text
+
+            # Готовим медиа с per-channel watermark
+            media_input: BufferedInputFile | str | None = None
+            if raw_media_bytes:
+                if media_type != "video":
+                    wm = channel_watermarks.get(channel)
+                    processed = process_image(
+                        raw_media_bytes,
+                        watermark_text=wm,
+                        crop_bottom_percent=getattr(project, "photo_crop_bottom", 0) or 0,
+                    )
+                    media_input = BufferedInputFile(processed, filename="media.jpg")
+                else:
+                    media_input = BufferedInputFile(raw_media_bytes, filename="media.mp4")
+            elif media_file_id:
+                media_input = media_file_id
+
+            if media_input:
+                try:
+                    if media_type == "video":
+                        await bot.send_video(
+                            chat_id=channel, video=media_input,
+                            caption=channel_text, parse_mode="HTML"
+                        )
+                    else:
+                        await bot.send_photo(
+                            chat_id=channel, photo=media_input,
+                            caption=channel_text, parse_mode="HTML"
+                        )
+                except Exception as media_err:
+                    logger.error(f"Media send failed ({channel}): {media_err}, fallback to text")
+                    await bot.send_message(
+                        chat_id=channel, text=channel_text,
+                        parse_mode="HTML",
+                        link_preview_options=LinkPreviewOptions(is_disabled=True),
+                    )
+            else:
+                await bot.send_message(
+                    chat_id=channel, text=channel_text,
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+            logger.info(f"Published draft {draft.id} to {channel}")
+            if not success:
+                draft.published_to_channel = channel  # сохраняем первый канал
+            success = True
+        except Exception as e:
+            logger.error(f"Failed to publish to {channel}: {e}")
+
+    if success:
+        draft.status = PostStatus.PUBLISHED
+        await session.commit()
+
+    return success
+
+
+async def publish_pending(bot: Bot, session_factory: async_sessionmaker) -> int:
+    """Публикует все одобренные посты."""
+    async with session_factory() as session:
+        result = await session.execute(
+            select(PostDraft).where(PostDraft.status == PostStatus.APPROVED)
+        )
+        drafts = list(result.scalars().all())
+
+    published = 0
+    for draft in drafts:
+        async with session_factory() as session:
+            result = await session.execute(
+                select(PostDraft).where(PostDraft.id == draft.id)
+            )
+            fresh = result.scalar_one_or_none()
+            if not fresh or fresh.status != PostStatus.APPROVED:
+                continue
+            ok = await publish_post(bot, session, fresh)
+            if ok:
+                published += 1
+
+    return published
