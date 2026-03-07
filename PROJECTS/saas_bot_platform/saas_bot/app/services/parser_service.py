@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.models import PostDraft, PostStatus, Project, Source, SourceStatus, SourceType
-from app.services.ai_service import rewrite_post
+from app.services.ai_service import rewrite_post, summarize_post
 
 
 def _channel_to_url(source_url: str) -> str:
@@ -139,30 +139,55 @@ def _text_hash(text: str) -> str:
     return hashlib.md5(text.encode()).hexdigest()
 
 
+def _normalized_hash(text: str) -> str:
+    """Hash of normalized text for fuzzy cross-source dedup (strips punctuation, lowercases)."""
+    norm = re.sub(r"[^\w\s]", " ", text.lower())
+    norm = re.sub(r"\s+", " ", norm).strip()
+    # Use first 300 chars to avoid false positives on very long posts with shared intros
+    return hashlib.md5(norm[:300].encode()).hexdigest()
+
+
 # Расширенный список рекламных ключевых слов
 _AD_KEYWORDS = [
     # Подписки и каналы
     "подписывайся", "подписаться", "подписывайтесь",
     "наш канал", "наши каналы", "наш чат", "наш сайт",
     "наша группа", "наш telegram", "наш телеграм",
+    "мы в телеграм", "мы в telegram",
+    "наш instagram", "наш инстаграм",
+    "наш youtube", "наш ютуб", "наш тик-ток", "наш tiktok",
     "переходи в канал", "переходите в канал",
     "вступай", "вступайте", "присоединяйся", "присоединяйтесь",
     "читайте также", "читайте нас", "читайте больше", "читать полностью",
     "больше новостей", "больше материалов", "больше на сайте",
     "следите за нами", "следите за обновлениями",
+    "подписаться на канал", "подпишись на канал", "подпишись и получи",
     # Реклама
     "реклама", "рекл.", "рекл:", "на правах рекламы",
     "партнёрский материал", "партнерский материал",
     "спонсор", "sponsored by", "при поддержке",
-    "промокод", "promo", "скидка", "акция", "распродажа",
-    "закажи сейчас", "заказать сейчас",
+    "промокод", "promo code", "скидка по промокоду",
+    "акция", "распродажа", "специальное предложение",
+    "закажи сейчас", "заказать сейчас", "купи сейчас", "купить здесь",
+    "оставь заявку", "оставить заявку",
+    "зарегистрируйся", "зарегистрироваться",
+    "получи бесплатно", "получить бесплатно",
+    "только сегодня", "успей купить", "ограниченное предложение",
+    "эксклюзивно для подписчиков",
+    # Переходы и клики
+    "переходи по ссылке", "переходите по ссылке",
+    "жми по ссылке", "жмите по ссылке",
+    "кликай", "нажми здесь", "нажмите здесь",
     # Репосты и ссылки
     "via @", "by @", "перепост", "репост",
     "продолжение по ссылке", "читать далее",
     "подробнее:", "подробности:", "ссылка в био", "ссылка в шапке",
+    "подробная информация по ссылке",
     # Прочее
     "донат", "поддержи канал", "поддержать канал",
     "поставь лайк", "поделись", "сохрани себе",
+    "не является финансовым советом", "не является инвестиционным советом",
+    "dyor", "not financial advice", "nfa",
 ]
 
 # Рекламные хэштеги
@@ -174,6 +199,24 @@ _AD_HASHTAGS = re.compile(
 
 # Сторонние домены (не t.me) в строке — признак рекламы
 _EXTERNAL_DOMAIN = re.compile(r"https?://(?!t\.me)[^\s]+\.[a-z]{2,}|(?<!\w)(?!t\.me)\w[\w\-]+\.(com|io|net|org|app|bet|ru|co)\b", re.IGNORECASE)
+
+# URL-сокращатели — всегда реклама/спам
+_URL_SHORTENERS = re.compile(
+    r"https?://(?:bit\.ly|tinyurl\.com|goo\.gl|ow\.ly|short\.io|rb\.gy|cutt\.ly|clck\.ru|is\.gd|t\.co)/\S+",
+    re.IGNORECASE,
+)
+
+# Строки-номера телефонов (отдельная строка)
+_PHONE_LINE = re.compile(
+    r"^\+?(?:[78][\s\-]?)?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}$"
+)
+
+# Строки с явным ценовым предложением (цена/тариф/план + сумма)
+_PRICE_OFFER = re.compile(
+    r"(?:^|\b)(?:цена|стоимость|тариф|план|price|cost|от|за)\s*:?\s*\d[\d\s]*"
+    r"(?:руб|rub|₽|\$|usd|usdt|usdc|ton|btc|eth|€)\b",
+    re.IGNORECASE,
+)
 
 # Минимальное кол-во слов в посте после чистки
 _MIN_WORDS = 5
@@ -190,6 +233,15 @@ def _is_mostly_ad(original: str, cleaned: str) -> bool:
     # Если после чистки меньше MIN_WORDS слов — слишком короткий
     if clean_words < _MIN_WORDS:
         return True
+    # Если оригинал состоит преимущественно из эмодзи (emoji-spam polls/reactions)
+    chars = [c for c in original if c.isprintable() and not c.isspace()]
+    if chars:
+        emoji_chars = sum(
+            1 for c in chars
+            if ('\U0001F000' <= c <= '\U0001FFFF') or ('\u2600' <= c <= '\u27BF')
+        )
+        if emoji_chars / len(chars) > 0.5 and orig_words < 20:
+            return True
     return False
 
 def _detect_language(text: str) -> str:
@@ -242,6 +294,15 @@ def clean_post(text: str, source_name: str = "", footer_template: str = "") -> s
         # Строка содержит внешний домен (не t.me) — реклама сторонних сайтов
         elif _EXTERNAL_DOMAIN.search(stripped):
             is_ad = True
+        # Строка содержит URL-сокращатель
+        elif _URL_SHORTENERS.search(stripped):
+            is_ad = True
+        # Строка — номер телефона
+        elif _PHONE_LINE.match(stripped):
+            is_ad = True
+        # Строка — ценовое предложение (цена/тариф + сумма)
+        elif _PRICE_OFFER.search(stripped) and len(stripped.split()) < 10:
+            is_ad = True
         # Строка содержит рекламное ключевое слово
         elif any(kw in low for kw in _AD_KEYWORDS):
             is_ad = True
@@ -254,6 +315,27 @@ def clean_post(text: str, source_name: str = "", footer_template: str = "") -> s
         cleaned = re.sub(r"\s*t\.me/\S+", "", cleaned)
         cleaned = re.sub(r"\s+@\w+\s*$", "", cleaned)   # @mention в конце
         cleaned = re.sub(r"^\s*@\w+\s+", "", cleaned)   # @mention в начале
+        cleaned = _URL_SHORTENERS.sub("", cleaned)       # убираем URL-сокращатели
+
+        # Sentence-level filtering: убираем рекламные предложения внутри строки
+        cleaned_stripped = cleaned.strip()
+        if cleaned_stripped:
+            parts = re.split(r"(?<=[.!?])\s+", cleaned_stripped)
+            if len(parts) > 1:
+                good_parts = []
+                for part in parts:
+                    p_low = part.lower()
+                    if any(kw in p_low for kw in _AD_KEYWORDS):
+                        continue
+                    if _AD_HASHTAGS.search(part):
+                        continue
+                    if _URL_SHORTENERS.search(part):
+                        continue
+                    good_parts.append(part)
+                if good_parts:
+                    cleaned = " ".join(good_parts)
+                else:
+                    continue  # все предложения рекламные — пропускаем строку
 
         if cleaned.strip():
             cleaned_lines.append(cleaned)
@@ -385,15 +467,22 @@ async def parse_source(
     if not posts:
         return 0
 
+    # Project-wide dedup: check across ALL sources of this project
     existing_result = await db_session.execute(
-        select(PostDraft.original_text).where(PostDraft.source_id == source.id)
+        select(PostDraft.original_text).where(PostDraft.project_id == source.project_id)
     )
     existing_texts = {row[0] for row in existing_result.fetchall() if row[0]}
     existing_hashes = {_text_hash(t) for t in existing_texts}
+    existing_norm_hashes = {_normalized_hash(t) for t in existing_texts}
 
+    log = logging.getLogger(__name__)
     new_count = 0
     for post in posts:
         if post["hash"] in existing_hashes:
+            continue
+        norm_h = _normalized_hash(post["text"])
+        if norm_h in existing_norm_hashes:
+            log.info(f"Source {source.name}: skipped near-duplicate (cross-source)")
             continue
 
         base_text = post["text"]
@@ -411,6 +500,13 @@ async def parse_source(
         custom_prompt = source.custom_prompt or None
 
         ai_text = await rewrite_post(base_text, style=default_style, custom_prompt=custom_prompt)
+
+        # Auto-summarize if rewritten post is still very long (>200 words)
+        if ai_text and len(ai_text.split()) > 200 and default_style not in ("short", "summarize"):
+            summary = await summarize_post(ai_text)
+            if summary and len(summary.split()) < len(ai_text.split()):
+                ai_text = summary
+                log.info(f"Source {source.name}: auto-summarized long post")
 
         # Нормализуем переносы в AI тексте
         if ai_text:
@@ -455,7 +551,7 @@ async def parse_source(
         # Детектор рекламного поста — пропускаем если пост почти весь реклама
         content_only = final_text.split("\n\n")[0] if "\n\n" in final_text else final_text
         if _is_mostly_ad(base_text, content_only):
-            logging.getLogger(__name__).info(f"Source {source.name}: skipped ad post ({len(base_text.split())}w -> {len(content_only.split())}w)")
+            log.info(f"Source {source.name}: skipped ad post ({len(base_text.split())}w -> {len(content_only.split())}w)")
             continue
 
         draft = PostDraft(
@@ -469,12 +565,13 @@ async def parse_source(
         )
         db_session.add(draft)
         existing_hashes.add(post["hash"])
+        existing_norm_hashes.add(norm_h)
         new_count += 1
 
     if new_count > 0:
         source.total_collected = (source.total_collected or 0) + new_count
         await db_session.commit()
-        logging.getLogger(__name__).info(f"Source {source.name}: +{new_count} new posts")
+        log.info(f"Source {source.name}: +{new_count} new posts")
 
     return new_count
 
