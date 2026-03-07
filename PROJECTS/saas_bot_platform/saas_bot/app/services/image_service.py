@@ -6,19 +6,51 @@ Image Service — обработка фото перед публикацией.
 """
 import io
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
 # Порог однотонности полосы (0-255): чем ниже — тем строже
-_UNIFORMITY_THRESHOLD = 30
+_UNIFORMITY_THRESHOLD = 25
 # Максимальная высота полосы для автодетекта (% от высоты фото)
-_MAX_STRIP_PERCENT = 20
+_MAX_STRIP_PERCENT = 25
 # Минимальная ширина полосы для обнаружения (% от ширины)
 _MIN_STRIP_WIDTH_PERCENT = 70
+# Минимальный перепад яркости между контентом и баннером (0-255)
+_EDGE_BRIGHTNESS_DIFF = 45
+# Максимальный разброс яркости внутри баннера — если меньше, баннер однородный
+_BAND_VARIANCE_LIMIT = 55
 
 
-def _is_uniform_strip(pixels, width: int, start_y: int, end_y: int) -> bool:
+def _detect_banner_by_edge(pixels: "Any", w: int, h: int, max_h: int) -> int:
+    """Detect bottom banner/text overlay by finding a horizontal brightness edge.
+    Returns the height of the detected banner (0 if none found)."""
+    step = max(1, w // 24)
+
+    def row_brightness(y: int) -> float:
+        vals = []
+        for x in range(0, w, step):
+            try:
+                px = pixels[x, y]  # type: ignore[index]
+                rgb = px[:3] if isinstance(px, (list, tuple)) else (px, px, px)
+                vals.append((rgb[0] + rgb[1] + rgb[2]) / 3)
+            except Exception:
+                pass
+        return sum(vals) / len(vals) if vals else 128.0
+
+    # Scan upward from bottom, look for a strong horizontal brightness edge
+    for y in range(h - 4, h - max_h, -2):
+        above = row_brightness(y - 4)
+        below = row_brightness(y)
+        if abs(above - below) > _EDGE_BRIGHTNESS_DIFF:
+            # Verify the band below is fairly uniform (not natural image content)
+            band_brightness = [row_brightness(yy) for yy in range(y, h, 2)]
+            if band_brightness and (max(band_brightness) - min(band_brightness)) < _BAND_VARIANCE_LIMIT:
+                return h - y
+    return 0
+
+
+def _is_uniform_strip(pixels: "Any", width: int, start_y: int, end_y: int) -> bool:
     """Проверяет, является ли горизонтальная полоса однотонной (логотип/фон)."""
     sample_x = [int(width * i / 8) for i in range(1, 8)]
     colors = []
@@ -67,12 +99,12 @@ def process_image(
         img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
         w, h = img.size
 
-        # ── 1. Автодетект однотонной полосы снизу ──
+        # ── 1. Автодетект водяного знака/баннера снизу ──
         pixels = img.load()
         strip_height = 0
         max_strip = int(h * _MAX_STRIP_PERCENT / 100)
 
-        # Проверяем полосы снизу вверх (по 2px за раз)
+        # Метод 1: однотонная полоса (сплошной фон)
         for strip_end in range(h, h - max_strip, -2):
             strip_start = strip_end - 2
             if strip_start < 0:
@@ -81,6 +113,10 @@ def process_image(
                 strip_height = h - strip_start
             else:
                 break
+
+        # Метод 2: баннер с текстом (перепад яркости на краю)
+        if strip_height == 0:
+            strip_height = _detect_banner_by_edge(pixels, w, h, max_strip)
 
         # ── 2. Принудительная обрезка снизу ──
         forced_crop = int(h * crop_bottom_percent / 100)
