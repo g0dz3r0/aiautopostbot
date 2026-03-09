@@ -467,7 +467,18 @@ async def parse_source(
     if not posts:
         return 0
 
-    # Project-wide dedup: check across ALL sources of this project
+    log = logging.getLogger(__name__)
+
+    # ── Dedup layer 1: source_post_id (exact match — надёжнее всего) ──
+    existing_post_ids_result = await db_session.execute(
+        select(PostDraft.source_post_id).where(
+            PostDraft.project_id == source.project_id,
+            PostDraft.source_post_id.isnot(None),
+        )
+    )
+    existing_post_ids: set[str] = {row[0] for row in existing_post_ids_result.fetchall() if row[0]}
+
+    # ── Dedup layer 2: text hash (fallback для постов без post_id или старых записей) ──
     existing_result = await db_session.execute(
         select(PostDraft.original_text).where(PostDraft.project_id == source.project_id)
     )
@@ -475,9 +486,16 @@ async def parse_source(
     existing_hashes = {_text_hash(t) for t in existing_texts}
     existing_norm_hashes = {_normalized_hash(t) for t in existing_texts}
 
-    log = logging.getLogger(__name__)
     new_count = 0
     for post in posts:
+        post_id = post.get("post_id") or ""
+
+        # Проверяем по source_post_id — самый надёжный способ
+        if post_id and post_id in existing_post_ids:
+            log.debug(f"Source {source.name}: skipped known post_id {post_id}")
+            continue
+
+        # Проверяем по хэшу текста (для Twitter и старых записей без post_id)
         if post["hash"] in existing_hashes:
             continue
         norm_h = _normalized_hash(post["text"])
@@ -561,16 +579,22 @@ async def parse_source(
             rewritten_text=final_text,
             media_url=post.get("media_url"),
             media_type=post.get("media_type"),
+            source_post_id=post_id or None,
             status=PostStatus.PENDING_APPROVAL,
         )
         db_session.add(draft)
         existing_hashes.add(post["hash"])
         existing_norm_hashes.add(norm_h)
+        if post_id:
+            existing_post_ids.add(post_id)
         new_count += 1
 
+    # Обновляем время последнего парсинга всегда (даже если нет новых постов)
+    source.last_parsed_at = datetime.now(timezone.utc)
     if new_count > 0:
         source.total_collected = (source.total_collected or 0) + new_count
-        await db_session.commit()
+    await db_session.commit()
+    if new_count > 0:
         log.info(f"Source {source.name}: +{new_count} new posts")
 
     return new_count

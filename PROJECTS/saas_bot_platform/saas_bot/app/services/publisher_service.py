@@ -100,8 +100,8 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
             if not raw_media_bytes:
                 logger.warning(f"Could not download media, sending text only")
         else:
-            # file_id — скачиваем через Telegram API чтобы применить watermark
-            if media_type != "video":
+            # file_id — скачиваем через Telegram API чтобы применить watermark (только фото)
+            if media_type == "photo":
                 try:
                     tg_file = await bot.get_file(media_source)
                     if tg_file.file_path:
@@ -173,14 +173,16 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
             # Готовим медиа с per-channel watermark
             media_input: BufferedInputFile | str | None = None
             if raw_media_bytes:
-                if media_type != "video":
-                    wm = channel_watermarks.get(channel)
+                wm = channel_watermarks.get(channel)
+                if media_type == "photo":
                     processed = process_image(
                         raw_media_bytes,
                         watermark_text=wm,
                         crop_bottom_percent=getattr(project, "photo_crop_bottom", 0) or 0,
                     )
                     media_input = BufferedInputFile(processed, filename="media.jpg")
+                elif media_type == "animation":
+                    media_input = BufferedInputFile(raw_media_bytes, filename="media.gif")
                 else:
                     media_input = BufferedInputFile(raw_media_bytes, filename="media.mp4")
             elif media_file_id:
@@ -191,6 +193,11 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
                     if media_type == "video":
                         await bot.send_video(
                             chat_id=channel, video=media_input,
+                            caption=channel_text, parse_mode="HTML"
+                        )
+                    elif media_type == "animation":
+                        await bot.send_animation(
+                            chat_id=channel, animation=media_input,
                             caption=channel_text, parse_mode="HTML"
                         )
                     else:

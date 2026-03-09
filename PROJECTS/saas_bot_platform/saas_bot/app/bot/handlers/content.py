@@ -1,5 +1,6 @@
 """Content bot handlers — каналы, источники, очередь, аналитика."""
 import asyncio
+import html as _html
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -7,7 +8,7 @@ from aiogram.filters import StateFilter
 from aiogram.types import (
     CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message,
 )
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.keyboards import kb_moderation, kb_ai_styles
@@ -142,6 +143,17 @@ def _has_access(user: User) -> bool:
 
 def _no_access_msg() -> str:
     return "🔒 Эта функция доступна по подписке.\n\nНажми 🔓 <b>Купить доступ</b>"
+
+
+async def _safe_edit(message: Message, text: str, reply_markup=None) -> None:
+    """Редактирует сообщение — работает и для текстовых, и для фото/видео сообщений."""
+    try:
+        await message.edit_text(text, reply_markup=reply_markup)
+    except Exception:
+        try:
+            await message.edit_caption(caption=text, reply_markup=reply_markup)
+        except Exception:
+            await message.answer(text, reply_markup=reply_markup)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -567,9 +579,9 @@ async def cb_edit_footer(callback: CallbackQuery, state: FSMContext, project: Pr
     await state.set_state(EditFooterState.waiting_footer)
     await callback.answer()
 
-    current_text = f"\n\n<b>Текущий футер:</b>\n{current}" if current else ""
+    current_text = f"\n\n<b>Текущий футер:</b>\n{_html.escape(current)}" if current else ""
     await callback.message.answer(
-        f"✏️ <b>Футер для {ch}</b>{current_text}\n\n"
+        f"✏️ <b>Футер для {_html.escape(ch)}</b>{current_text}\n\n"
         f"Просто напиши текст который будет в конце каждого поста.\n\n"
         f"<b>Переменная</b> <code>{{source}}</code> — заменяется на название источника.\n\n"
         f"<b>Чтобы сделать кликабельную ссылку:</b>\n"
@@ -1006,32 +1018,101 @@ async def show_analytics(message: Message, session: AsyncSession, user: User, pr
 # ОЧЕРЕДЬ ПОСТОВ
 # ──────────────────────────────────────────────────────────────────────────────
 
+_QUEUE_PAGE_SIZE = 5
+
+
+def _strip_footer_text(text: str) -> str:
+    """Убирает футер из текста для отображения в очереди."""
+    import re as _re
+    clean = _re.sub(r'\n\n[⭐📌💬🔀].+$', '', text, flags=_re.DOTALL).strip()
+    if clean != text.strip():
+        return clean
+    parts = text.strip().split('\n\n')
+    if len(parts) > 1:
+        return '\n\n'.join(parts[:-1]).strip()
+    return text.strip()
+
+
+def _build_post_display(draft: "PostDraft", sources_map: dict) -> str:  # type: ignore[name-defined]
+    """Формирует текст поста для отображения в очереди."""
+    ai_text = draft.rewritten_text or ""
+    orig_text = draft.original_text or ""
+
+    header_parts = []
+    src = sources_map.get(draft.source_id) if draft.source_id else None
+    if src:
+        header_parts.append(f"📡 <b>{src.name}</b>")
+        tch = _get_source_channels(src)
+        if tch:
+            header_parts.append(f"➡️ {', '.join(tch)}")
+        else:
+            header_parts.append("➡️ все каналы")
+    header = "  ".join(header_parts) + "\n\n" if header_parts else ""
+
+    ai_clean = _strip_footer_text(ai_text) if ai_text else ""
+    orig_clean = _strip_footer_text(orig_text) if orig_text else ""
+
+    if ai_clean and orig_clean and ai_clean != orig_clean:
+        orig_preview = orig_clean[:400] + ("..." if len(orig_clean) > 400 else "")
+        ai_preview = ai_clean[:1500] + ("..." if len(ai_clean) > 1500 else "")
+        display_text = (
+            f"{header}"
+            f"📄 <b>Оригинал:</b>\n<i>{orig_preview}</i>\n\n"
+            f"🤖 <b>AI версия:</b>\n{ai_preview}"
+        )
+    else:
+        display_text = header + (ai_clean or orig_clean)[:3000]
+
+    # Бейдж: есть фото из источника, но пользователь ещё не добавил custom_media
+    if draft.media_url and not draft.custom_media:
+        display_text += "\n\n🖼 <i>Есть фото из источника</i>"
+
+    return display_text
+
+
 @router.message(F.text == "📝 Очередь постов")
 async def show_queue(message: Message, session: AsyncSession, user: User, project: Project):
+    await _show_queue_page(message, session, user, project, page=0)
+
+
+async def _show_queue_page(
+    message: Message, session: AsyncSession, user: User, project: Project, page: int = 0
+) -> None:
     if not _has_access(user):
         await message.answer(_no_access_msg())
         return
 
-    result = await session.execute(
-        select(PostDraft)
-        .where(PostDraft.project_id == project.id, PostDraft.status == PostStatus.PENDING_APPROVAL)
-        .order_by(PostDraft.created_at.asc())
-        .limit(5)
-    )
-    drafts = list(result.scalars().all())
+    # Общее количество постов в очереди
+    total = await session.scalar(
+        select(func.count(PostDraft.id)).where(
+            PostDraft.project_id == project.id, PostDraft.status == PostStatus.PENDING_APPROVAL
+        )
+    ) or 0
 
-    if not drafts:
+    if total == 0:
         await message.answer(
             "📝 <b>Очередь пуста</b>\n\n"
             "Новые посты появятся здесь после того как бот спарсит их из источников."
         )
         return
 
-    await message.answer(f"📝 Постов на проверке: <b>{len(drafts)}</b>")
+    offset = page * _QUEUE_PAGE_SIZE
+    result = await session.execute(
+        select(PostDraft)
+        .where(PostDraft.project_id == project.id, PostDraft.status == PostStatus.PENDING_APPROVAL)
+        .order_by(PostDraft.created_at.asc())
+        .offset(offset)
+        .limit(_QUEUE_PAGE_SIZE)
+    )
+    drafts = list(result.scalars().all())
+
+    if not drafts:
+        await message.answer("📝 <b>Очередь пуста</b>\n\nВсе посты проверены.")
+        return
 
     # Загружаем источники для всех постов одним запросом
     source_ids = [d.source_id for d in drafts if d.source_id]
-    sources_map = {}
+    sources_map: dict = {}
     if source_ids:
         src_result = await session.execute(
             select(Source).where(Source.id.in_(source_ids))
@@ -1039,58 +1120,58 @@ async def show_queue(message: Message, session: AsyncSession, user: User, projec
         for s in src_result.scalars().all():
             sources_map[s.id] = s
 
-    def _strip_footer(text: str) -> str:
-        """Убирает футер из текста для отображения в очереди."""
-        import re as _re
-        # Сначала пробуем убрать дефолтный футер (⭐📌💬)
-        clean = _re.sub(r'\n\n[⭐📌💬🔀].+$', '', text, flags=_re.DOTALL).strip()
-        if clean != text.strip():
-            return clean
-        # Кастомный футер — всегда последний параграф после \n\n
-        # Убираем его если параграфов больше одного
-        parts = text.strip().split('\n\n')
-        if len(parts) > 1:
-            return '\n\n'.join(parts[:-1]).strip()
-        return text.strip()
+    start = offset + 1
+    end = offset + len(drafts)
+    if total > _QUEUE_PAGE_SIZE:
+        header_msg = f"📝 Показано <b>{start}–{end}</b> из <b>{total}</b> постов на проверке"
+    else:
+        header_msg = f"📝 Постов на проверке: <b>{total}</b>"
+    await message.answer(header_msg)
 
     for draft in drafts:
-        ai_text = draft.rewritten_text or ""
-        orig_text = draft.original_text or ""
-
-        # Строим шапку поста — источник и канал назначения
-        header_parts = []
-        src = sources_map.get(draft.source_id) if draft.source_id else None
-        if src:
-            header_parts.append(f"📡 <b>{src.name}</b>")
-            tch = _get_source_channels(src)
-            if tch:
-                header_parts.append(f"➡️ {', '.join(tch)}")
-            else:
-                header_parts.append("➡️ все каналы")
-        header = "  ".join(header_parts) + "\n\n" if header_parts else ""
-
-        # Показываем без футера
-        ai_clean = _strip_footer(ai_text) if ai_text else ""
-        orig_clean = _strip_footer(orig_text) if orig_text else ""
-
-        if ai_clean and orig_clean and ai_clean != orig_clean:
-            orig_preview = orig_clean[:400] + ("..." if len(orig_clean) > 400 else "")
-            ai_preview = ai_clean[:1500] + ("..." if len(ai_clean) > 1500 else "")
-            display_text = (
-                f"{header}"
-                f"📄 <b>Оригинал:</b>\n<i>{orig_preview}</i>\n\n"
-                f"🤖 <b>AI версия:</b>\n{ai_preview}"
-            )
-        else:
-            display_text = header + (ai_clean or orig_clean)[:3000]
-
+        display_text = _build_post_display(draft, sources_map)
         has_media = bool(draft.media_url or draft.custom_media)
         kb = kb_moderation(draft.id, has_media=has_media)
 
         if draft.custom_media:
-            await message.answer_photo(photo=draft.custom_media, caption=display_text[:1024], reply_markup=kb)
+            try:
+                await message.answer_photo(
+                    photo=draft.custom_media, caption=display_text[:1024], reply_markup=kb
+                )
+            except Exception:
+                await message.answer(display_text, reply_markup=kb)
         else:
             await message.answer(display_text, reply_markup=kb)
+
+    # Пагинация — кнопка «Ещё» после последнего поста если есть больше
+    if end < total:
+        remaining = total - end
+        next_count = min(_QUEUE_PAGE_SIZE, remaining)
+        next_kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text=f"➡️ Ещё {next_count} (осталось {remaining})",
+                callback_data=f"queue_page:{page + 1}",
+            )
+        ]])
+        await message.answer(
+            f"<i>Показано {start}–{end} из {total} постов.</i>",
+            reply_markup=next_kb,
+        )
+
+
+@router.callback_query(F.data.startswith("queue_page:"))
+async def cb_queue_page(
+    callback: CallbackQuery, session: AsyncSession, user: User, project: Project
+):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    page = int(callback.data.split(":")[1])
+    await callback.answer()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await _show_queue_page(callback.message, session, user, project, page=page)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1124,13 +1205,15 @@ async def cb_approve(callback: CallbackQuery, session: AsyncSession, user: User,
     bot = callback.bot
     ok = await publish_post(bot, session, draft)
     if ok:
-        await callback.message.edit_text("✅ Пост опубликован в канал!")
+        channel = draft.published_to_channel or "канал"
+        await _safe_edit(callback.message, f"✅ Опубликовано в <code>{channel}</code>!")
     else:
-        await callback.message.edit_text(
-            "✅ Пост одобрен, но не удалось отправить в канал.\n"
+        await _safe_edit(
+            callback.message,
+            "⚠️ Пост одобрен, но не удалось отправить в канал.\n"
             "Проверь что бот добавлен как администратор в канал."
         )
-    await callback.answer("✅")
+    await callback.answer("✅ Опубликовано!")
 
 
 @router.callback_query(F.data.startswith("reject:"))
@@ -1147,7 +1230,7 @@ async def cb_reject(callback: CallbackQuery, session: AsyncSession, user: User, 
         return
     draft.status = PostStatus.REJECTED
     await session.commit()
-    await callback.message.edit_text("❌ Пост отклонён")
+    await _safe_edit(callback.message, "❌ Пост отклонён")
     await callback.answer()
 
 
@@ -1162,12 +1245,19 @@ async def cb_add_photo(callback: CallbackQuery, state: FSMContext, user: User):
     draft_id = int(callback.data.split(":")[1])
     await state.update_data(draft_id=draft_id)
     await state.set_state(AddPhotoState.waiting_photo)
-    await callback.message.answer("🖼 Отправь фото для поста:")
+    await callback.message.answer("🖼 Отправь фото, GIF или видео для поста:")
     await callback.answer()
 
 
-@router.message(AddPhotoState.waiting_photo, F.photo)
-async def process_photo(message: Message, state: FSMContext, session: AsyncSession, user: User, project: Project):
+async def _save_media_and_reply(
+    message: Message,
+    state: FSMContext,
+    session: AsyncSession,
+    project: Project,
+    file_id: str,
+    media_type: str,
+) -> None:
+    """Общая логика сохранения медиа (фото/видео/GIF) после выбора пользователя."""
     data = await state.get_data()
     draft_id = data.get("draft_id")
     result = await session.execute(
@@ -1179,39 +1269,68 @@ async def process_photo(message: Message, state: FSMContext, session: AsyncSessi
         await state.clear()
         return
 
-    # Сохраняем file_id фото
-    assert message.photo
-    file_id = message.photo[-1].file_id
     draft.custom_media = file_id
+    draft.media_type = media_type
     await session.commit()
     await state.clear()
 
-    # Показываем пост с новым фото и кнопками модерации
-    ai_text = draft.rewritten_text or draft.original_text or ""
     assert draft_id is not None
     kb = kb_moderation(draft_id, has_media=True)
+    ai_text = draft.rewritten_text or draft.original_text or ""
+    caption = f"✅ Медиа обновлено!\n\n{ai_text}"[:1024]
     try:
-        await message.answer_photo(
-            photo=file_id,
-            caption=f"✅ Фото добавлено!\n\n{ai_text[:1024]}",
-            reply_markup=kb
-        )
+        if media_type == "video":
+            await message.answer_video(video=file_id, caption=caption, reply_markup=kb)
+        elif media_type == "animation":
+            await message.answer_animation(animation=file_id, caption=caption, reply_markup=kb)
+        else:
+            await message.answer_photo(photo=file_id, caption=caption, reply_markup=kb)
     except Exception:
-        await message.answer(f"✅ Фото сохранено для поста #{draft_id}", reply_markup=kb)
+        await message.answer(f"✅ Медиа сохранено для поста #{draft_id}", reply_markup=kb)
+
+
+@router.message(AddPhotoState.waiting_photo, F.photo)
+async def process_photo(message: Message, state: FSMContext, session: AsyncSession, user: User, project: Project):
+    assert message.photo
+    await _save_media_and_reply(
+        message, state, session, project,
+        file_id=message.photo[-1].file_id,
+        media_type="photo",
+    )
+
+
+@router.message(AddPhotoState.waiting_photo, F.video)
+async def process_video(message: Message, state: FSMContext, session: AsyncSession, user: User, project: Project):
+    assert message.video
+    await _save_media_and_reply(
+        message, state, session, project,
+        file_id=message.video.file_id,
+        media_type="video",
+    )
+
+
+@router.message(AddPhotoState.waiting_photo, F.animation)
+async def process_animation(message: Message, state: FSMContext, session: AsyncSession, user: User, project: Project):
+    assert message.animation
+    await _save_media_and_reply(
+        message, state, session, project,
+        file_id=message.animation.file_id,
+        media_type="animation",
+    )
 
 
 @router.message(AddPhotoState.waiting_photo)
 async def process_photo_wrong(message: Message, state: FSMContext):
-    """Пользователь прислал не фото."""
+    """Пользователь прислал не фото/видео/GIF."""
     if message.text and message.text in [
         "📝 Очередь постов", "📢 Мои каналы", "📊 Аналитика",
         "👤 Профиль", "ℹ️ Помощь", "📡 Мои источники",
         "➕ Добавить источник", "/cancel"
     ]:
         await state.clear()
-        await message.answer("❌ Добавление фото отменено.")
+        await message.answer("❌ Добавление медиа отменено.")
         return
-    await message.answer("⚠️ Отправь именно фото (не файл). Или /cancel для отмены.")
+    await message.answer("⚠️ Отправь фото, GIF или видео. Или /cancel для отмены.")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1246,16 +1365,15 @@ async def cb_use_original_media(callback: CallbackQuery, session: AsyncSession, 
                     # Отправляем во временное сообщение чтобы получить file_id
                     sent = await callback.message.answer_photo(
                         photo=input_file,
-                        caption="✅ Медиа загружено — будет добавлено к посту при публикации"
+                        caption="✅ Оригинальное фото добавлено к посту",
+                        reply_markup=kb_moderation(draft_id, has_media=True),
                     )
                     # Сохраняем file_id для дальнейшей публикации
                     if sent.photo:
                         draft.custom_media = sent.photo[-1].file_id
                     await session.commit()
                     try:
-                        await callback.message.edit_reply_markup(
-                            reply_markup=kb_moderation(draft_id, has_media=True)
-                        )
+                        await callback.message.edit_reply_markup(reply_markup=None)
                     except Exception:
                         pass
                     return
@@ -1341,9 +1459,10 @@ async def process_edit_text(message: Message, state: FSMContext, session: AsyncS
     await session.commit()
 
     assert draft_id is not None
+    has_media = bool(draft.media_url or draft.custom_media)
     await message.answer(
-        "✅ Текст обновлён с футером!\n\nПост ждёт в очереди — одобри его когда будет готов.",
-        reply_markup=kb_moderation(draft_id)
+        "✅ Текст обновлён!\n\nПост ждёт в очереди — одобри его когда будет готов.",
+        reply_markup=kb_moderation(draft_id, has_media=has_media)
     )
     await state.clear()
 
@@ -1355,6 +1474,7 @@ async def process_edit_text(message: Message, state: FSMContext, session: AsyncS
 @router.callback_query(F.data.startswith("preview:"))
 async def cb_preview(callback: CallbackQuery, session: AsyncSession, project: Project):
     assert callback.data
+    assert callback.bot
     assert isinstance(callback.message, Message)
     draft_id = int(callback.data.split(":")[1])
     result = await session.execute(
@@ -1365,27 +1485,120 @@ async def cb_preview(callback: CallbackQuery, session: AsyncSession, project: Pr
         await callback.answer("Пост не найден", show_alert=True)
         return
 
-    text = draft.rewritten_text or draft.original_text or ""
-    media = draft.custom_media or draft.media_url
-
     await callback.answer()
 
-    if media:
-        if draft.media_type == "video":
-            try:
-                await callback.message.answer_video(video=media, caption=f"👁 <b>Предпросмотр:</b>\n\n{text}")
-            except Exception:
-                await callback.message.answer(f"👁 <b>Предпросмотр:</b>\n\n{text}\n\n<i>[Видео: {media}]</i>")
+    import json as _j
+    import re as _re
+    from aiogram.types import BufferedInputFile, LinkPreviewOptions
+    from app.services.publisher_service import _download_media
+    from app.services.image_service import process_image
+
+    # Определяем первый канал проекта (для footer и watermark)
+    channels: list[str] = []
+    if project.telegram_channel_id:
+        try:
+            channels = _j.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+    first_channel = channels[0] if channels else None
+
+    # Строим текст с footer (как в publisher)
+    text = draft.rewritten_text or draft.original_text or ""
+    footers: dict = {}
+    if project.channel_footers:
+        try:
+            footers = _j.loads(project.channel_footers)
+        except Exception:
+            pass
+    if first_channel and footers.get(first_channel):
+        source_name = ""
+        if draft.source_id:
+            src = await session.get(Source, draft.source_id)
+            source_name = src.name if src else ""
+        base = text.strip()
+        base_clean = _re.sub(r'\n\n[⭐📌💬].+$', '', base, flags=_re.DOTALL).strip()
+        if base_clean == base.strip():
+            parts_t = base_clean.split('\n\n')
+            if len(parts_t) > 1:
+                base_clean = '\n\n'.join(parts_t[:-1]).strip()
+        channel_footer = footers[first_channel].replace("{source}", source_name)
+        text = f"{base_clean}\n\n{channel_footer}"
+
+    # Watermark канала
+    channel_watermarks: dict = {}
+    if project.channel_watermarks:
+        try:
+            channel_watermarks = _j.loads(project.channel_watermarks)
+        except Exception:
+            pass
+    wm = channel_watermarks.get(first_channel) if first_channel else None
+
+    # Загружаем и обрабатываем медиа (как в publisher)
+    media_source = draft.custom_media or draft.media_url
+    media_type = draft.media_type or "photo"
+    media_input = None
+    if media_source:
+        raw_bytes = None
+        if media_source.startswith("http"):
+            raw_bytes = await _download_media(media_source)
         else:
-            try:
-                await callback.message.answer_photo(photo=media, caption=f"👁 <b>Предпросмотр:</b>\n\n{text}")
-            except Exception:
-                # Если URL не работает — показываем только текст
-                await callback.message.answer(f"👁 <b>Предпросмотр:</b>\n\n{text}\n\n<i>[Фото из источника — будет добавлено при публикации]</i>")
+            if media_type == "photo":
+                try:
+                    tg_file = await callback.bot.get_file(media_source)
+                    if tg_file.file_path:
+                        buf = await callback.bot.download_file(tg_file.file_path)
+                        if buf is not None:
+                            raw_bytes = buf.read()  # type: ignore[union-attr]
+                except Exception:
+                    pass
+        if raw_bytes:
+            if media_type == "photo":
+                processed = process_image(
+                    raw_bytes,
+                    watermark_text=wm,
+                    crop_bottom_percent=getattr(project, "photo_crop_bottom", 0) or 0,
+                )
+                media_input = BufferedInputFile(processed, filename="preview.jpg")
+            elif media_type == "animation":
+                media_input = BufferedInputFile(raw_bytes, filename="preview.gif")
+            else:
+                media_input = BufferedInputFile(raw_bytes, filename="preview.mp4")
+        elif not media_source.startswith("http"):
+            media_input = media_source  # fallback file_id без watermark
+
+    # Telegram лимит caption = 1024 символа; overflow шлём отдельным сообщением
+    caption = text[:1024]
+    overflow = text[1024:] if len(text) > 1024 else None
+
+    if media_input:
+        try:
+            if media_type == "video":
+                await callback.message.answer_video(
+                    video=media_input, caption=caption, parse_mode="HTML"
+                )
+            elif media_type == "animation":
+                await callback.message.answer_animation(
+                    animation=media_input, caption=caption, parse_mode="HTML"
+                )
+            else:
+                await callback.message.answer_photo(
+                    photo=media_input, caption=caption, parse_mode="HTML"
+                )
+            if overflow:
+                await callback.message.answer(
+                    overflow, parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+        except Exception:
+            await callback.message.answer(
+                text, parse_mode="HTML",
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
     else:
-        from aiogram.types import LinkPreviewOptions
         await callback.message.answer(
-            f"👁 <b>Предпросмотр:</b>\n\n{text}",
+            text, parse_mode="HTML",
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
 
@@ -1572,6 +1785,17 @@ async def show_my_sources(message: Message, session: AsyncSession, user: User, p
             text=ai_label,
             callback_data=f"source_ai:{source.id}"
         )])
+        # Пауза / возобновление
+        if source.status == SourceStatus.PAUSED:
+            buttons.append([InlineKeyboardButton(
+                text="▶️ Возобновить",
+                callback_data=f"toggle_source:{source.id}",
+            )])
+        elif source.status == SourceStatus.ACTIVE:
+            buttons.append([InlineKeyboardButton(
+                text="⏸ Приостановить",
+                callback_data=f"toggle_source:{source.id}",
+            )])
         buttons.append([InlineKeyboardButton(
             text="🗑 Удалить источник",
             callback_data=f"del_source:{source.id}"
@@ -1599,11 +1823,41 @@ async def cb_delete_source(callback: CallbackQuery, session: AsyncSession, proje
         await callback.answer("Источник не найден", show_alert=True)
         return
     name = source.name
+    await session.execute(delete(PostDraft).where(PostDraft.source_id == source_id))
     await session.delete(source)
     await session.commit()
     await callback.answer("🗑 Источник удалён", show_alert=True)
     try:
         await callback.message.edit_text(f"🗑 <b>{name}</b> — удалён")
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("toggle_source:"))
+async def cb_toggle_source(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    source_id = int(callback.data.split(":")[1])
+    result = await session.execute(
+        select(Source).where(Source.id == source_id, Source.project_id == project.id)
+    )
+    source = result.scalar_one_or_none()
+    if not source:
+        await callback.answer("Источник не найден", show_alert=True)
+        return
+    if source.status == SourceStatus.ACTIVE:
+        source.status = SourceStatus.PAUSED
+        action_msg = "⏸ Приостановлен"
+    elif source.status == SourceStatus.PAUSED:
+        source.status = SourceStatus.ACTIVE
+        action_msg = "▶️ Возобновлён"
+    else:
+        await callback.answer("Нельзя изменить статус — источник в состоянии ошибки", show_alert=True)
+        return
+    await session.commit()
+    await callback.answer(f"{action_msg}: {source.name}", show_alert=True)
+    try:
+        await callback.message.edit_text(f"{action_msg}: <b>{source.name}</b>")
     except Exception:
         pass
 

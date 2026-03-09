@@ -78,6 +78,107 @@ def _is_uniform_strip(pixels: "Any", width: int, start_y: int, end_y: int) -> bo
     return True
 
 
+def _apply_watermark_to_frame(
+    frame: "Any",
+    watermark_text: str,
+    font: "Any",
+    font_size: int,
+) -> "Any":
+    """Наносит watermark pill на один кадр (RGBA Image)."""
+    from PIL import Image, ImageDraw
+    frame = frame.convert("RGBA")
+    w, h = frame.size
+    overlay = Image.new("RGBA", frame.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    text = watermark_text.strip()
+    bbox = draw.textbbox((0, 0), text, font=font)
+    text_w = bbox[2] - bbox[0]
+    text_h = bbox[3] - bbox[1]
+
+    pad_x = int(font_size * 1.1)
+    pad_y = int(font_size * 0.55)
+    pill_w = text_w + pad_x * 2
+    pill_h = text_h + pad_y * 2
+
+    bottom_margin = max(8, int(h * 0.03))
+    pill_x = (w - pill_w) // 2
+    pill_y = h - pill_h - bottom_margin
+    radius = pill_h // 2
+
+    def _draw_pill(drw: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int, r: int, fill: tuple) -> None:  # type: ignore[type-arg]
+        drw.ellipse((x0, y0, x0 + 2 * r, y1), fill=fill)
+        drw.ellipse((x1 - 2 * r, y0, x1, y1), fill=fill)
+        drw.rectangle((x0 + r, y0, x1 - r, y1), fill=fill)
+
+    _draw_pill(draw, int(pill_x), int(pill_y), int(pill_x + pill_w), int(pill_y + pill_h), int(radius), (0, 0, 0, 160))
+    draw.text((pill_x + (pill_w - text_w) // 2 + 1, pill_y + (pill_h - text_h) // 2 + 1), text, font=font, fill=(0, 0, 0, 120))
+    draw.text((pill_x + (pill_w - text_w) // 2, pill_y + (pill_h - text_h) // 2), text, font=font, fill=(255, 255, 255, 235))
+
+    return Image.alpha_composite(frame, overlay)
+
+
+def process_gif(
+    image_bytes: bytes,
+    watermark_text: Optional[str] = None,
+) -> bytes:
+    """Наносит watermark на каждый кадр GIF и возвращает новый GIF."""
+    try:
+        from PIL import Image, ImageFont, ImageSequence
+    except ImportError:
+        return image_bytes
+
+    try:
+        gif = Image.open(io.BytesIO(image_bytes))
+        if not hasattr(gif, 'n_frames') or gif.n_frames <= 1:
+            # Не анимированный — обрабатываем как обычное фото
+            return process_image(image_bytes, watermark_text=watermark_text)
+
+        if not watermark_text or not watermark_text.strip():
+            return image_bytes
+
+        w, h = gif.size
+        font_size = max(20, int(h * 0.06))
+        font = None
+        font_paths = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        ]
+        for fp in font_paths:
+            try:
+                font = ImageFont.truetype(fp, font_size)
+                break
+            except Exception:
+                pass
+        if font is None:
+            try:
+                font = ImageFont.load_default(size=font_size)
+            except TypeError:
+                font = ImageFont.load_default()
+
+        frames = []
+        durations = []
+        for frame in ImageSequence.Iterator(gif):
+            durations.append(frame.info.get("duration", 100))
+            f = _apply_watermark_to_frame(frame, watermark_text, font, font_size)
+            frames.append(f.convert("RGBA"))
+
+        output = io.BytesIO()
+        frames[0].save(
+            output,
+            format="GIF",
+            save_all=True,
+            append_images=frames[1:],
+            loop=gif.info.get("loop", 0),
+            duration=durations,
+            optimize=False,
+        )
+        return output.getvalue()
+    except Exception as e:
+        logger.error(f"GIF watermark error: {e}")
+        return image_bytes
+
+
 def process_image(
     image_bytes: bytes,
     watermark_text: Optional[str] = None,
@@ -133,8 +234,8 @@ def process_image(
             overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
             draw = ImageDraw.Draw(overlay)
 
-            # Размер шрифта — ~3.5% высоты
-            font_size = max(16, int(h * 0.038))
+            # Размер шрифта — ~6% высоты
+            font_size = max(20, int(h * 0.06))
             font = None
             font_paths = [
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -148,7 +249,10 @@ def process_image(
                 except Exception:
                     pass
             if font is None:
-                font = ImageFont.load_default()  # type: ignore[assignment]
+                try:
+                    font = ImageFont.load_default(size=font_size)  # type: ignore[assignment]
+                except TypeError:
+                    font = ImageFont.load_default()  # type: ignore[assignment]
 
             text = watermark_text.strip()
             bbox = draw.textbbox((0, 0), text, font=font)

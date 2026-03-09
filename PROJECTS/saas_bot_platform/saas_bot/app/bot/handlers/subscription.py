@@ -109,11 +109,11 @@ async def cb_sub_plans(callback: CallbackQuery, user: User):
     assert isinstance(callback.message, Message)
     await callback.message.edit_text(
         "💳 <b>Выбери план подписки:</b>\n\n"
-        "⭐️ <b>Базовый — $9/мес</b>\n"
+        "⭐️ <b>Базовый — $5/мес</b>\n"
         "  1 канал, 5 источников, 100 постов\n\n"
-        "🚀 <b>Про — $29/мес</b>\n"
+        "🚀 <b>Про — $15/мес</b>\n"
         "  5 каналов, 20 источников, 500 постов\n\n"
-        "♾ <b>Безлимит — $99/мес</b>\n"
+        "♾ <b>Безлимит — $40/мес</b>\n"
         "  Всё без ограничений",
         reply_markup=kb_plans(user.subscription_plan),
     )

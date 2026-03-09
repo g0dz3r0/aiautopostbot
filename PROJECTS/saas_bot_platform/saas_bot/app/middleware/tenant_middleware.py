@@ -101,13 +101,17 @@ class TenantMiddleware(BaseMiddleware):
                     user.full_name = from_user.full_name
             return user
 
+        from datetime import datetime, timedelta, timezone
         from_user = self._extract_from_user(event)
+        trial_expires = datetime.now(timezone.utc) + timedelta(days=3)
         user = User(
             telegram_id=telegram_id,
             username=from_user.username if from_user else None,
             full_name=from_user.full_name if from_user else None,
             role=UserRole.CUSTOMER,
-            subscription_plan=SubscriptionPlan.FREE,
+            subscription_plan=SubscriptionPlan.STARTER,
+            subscription_expires_at=trial_expires,
+            is_trial=True,
         )
         session.add(user)
         await session.flush()
