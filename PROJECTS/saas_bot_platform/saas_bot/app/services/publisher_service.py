@@ -1,6 +1,7 @@
 """Publisher Service — публикация одобренных постов в Telegram каналы."""
 import json
 import logging
+import re
 from datetime import datetime, timezone
 
 import aiohttp
@@ -13,6 +14,31 @@ from app.db.models import PostDraft, PostStatus, Project, SubscriptionPlan
 from app.services.image_service import process_image
 
 logger = logging.getLogger(__name__)
+
+
+# Valid Telegram HTML tags — only these are kept as real tags; everything else is escaped
+_VALID_TAG_RE = re.compile(
+    r'</?(?:b|i|u|s|code|pre|em|strong|strike|del|ins|a|br|tg-spoiler|tg-emoji)(?:\s[^>]*)?>',
+    re.IGNORECASE,
+)
+
+
+def sanitize_html(text: str) -> str:
+    """Escape bare &, < and > in text for Telegram HTML parse_mode,
+    while preserving valid Telegram HTML tags (<b>, <i>, <a href=...>, etc.)."""
+    # Step 1: escape bare & (not already a valid HTML entity)
+    text = re.sub(r'&(?!(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)', '&amp;', text)
+    # Step 2: escape < and > that are NOT part of valid Telegram HTML tags
+    parts: list[str] = []
+    pos = 0
+    for m in _VALID_TAG_RE.finditer(text):
+        chunk = text[pos:m.start()]
+        parts.append(chunk.replace('<', '&lt;').replace('>', '&gt;'))
+        parts.append(m.group())
+        pos = m.end()
+    tail = text[pos:]
+    parts.append(tail.replace('<', '&lt;').replace('>', '&gt;'))
+    return ''.join(parts)
 
 
 def _get_channels(project: Project) -> list[str]:
@@ -166,9 +192,9 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
                     if len(parts) > 1:
                         base_clean = '\n\n'.join(parts[:-1]).strip()
                 channel_footer = footers[channel].replace("{source}", source_name)
-                channel_text = f"{base_clean}\n\n{channel_footer}"
+                channel_text = sanitize_html(f"{base_clean}\n\n{channel_footer}")
             else:
-                channel_text = text
+                channel_text = sanitize_html(text)
 
             # Готовим медиа с per-channel watermark
             media_input: BufferedInputFile | str | None = None

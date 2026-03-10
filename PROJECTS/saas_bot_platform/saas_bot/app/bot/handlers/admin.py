@@ -73,12 +73,14 @@ async def show_finances(message: Message, session: AsyncSession, user: User):
 
     text = f"💰 <b>Кошелёк платформы</b>\n\n💵 Баланс: <b>${balance:,.2f}</b>\n\n"
 
+    import html as _html
     if history:
         text += "📋 <b>Последние поступления:</b>\n"
         for tx in history:
             if tx.amount > 0:
                 date = tx.created_at.strftime("%d.%m %H:%M")
-                text += f"  ➕ +${tx.amount:.2f} — {tx.description or tx.type.value} {date}\n"
+                desc = _html.escape(tx.description or tx.type.value)
+                text += f"  ➕ +${tx.amount:.2f} — {desc} {date}\n"
 
     await message.answer(text, parse_mode="HTML")
 
@@ -97,11 +99,12 @@ async def show_all_users(message: Message, session: AsyncSession, user: User):
     )
     users = list(result.scalars().all())
 
+    import html as _html
     role_emoji = {UserRole.SUPER_ADMIN: "👑", UserRole.RESELLER: "🏪", UserRole.CUSTOMER: "👤"}
     lines = [f"👥 <b>Пользователи (последние {len(users)}):</b>\n"]
     for u in users:
         emoji = role_emoji.get(u.role, "•")
-        name = u.full_name or u.username or f"ID:{u.telegram_id}"
+        name = _html.escape(u.full_name or u.username or f"ID:{u.telegram_id}")
         plan = f" [{u.subscription_plan.value}]" if u.is_reseller else ""
         lines.append(f"{emoji} {name}{plan} — /user_{u.id}")
 
@@ -123,8 +126,9 @@ async def show_user_detail(message: Message, session: AsyncSession, user: User):
         await message.answer("❌ Пользователь не найден.")
         return
 
+    import html as _html
     balance = await wallet_service.get_balance(session, target)
-    name = target.full_name or target.username or f"ID:{target.telegram_id}"
+    name = _html.escape(target.full_name or target.username or f"ID:{target.telegram_id}")
 
     text = (
         f"👤 <b>{name}</b>\n"

@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import aiohttp
@@ -25,114 +25,6 @@ def _channel_to_url(source_url: str) -> str:
     return f"https://t.me/s/{channel}"
 
 
-# Twitter API v2 endpoint
-_TWITTER_API_URL = "https://api.twitter.com/2"
-
-
-def _twitter_to_username(source_url: str) -> str:
-    """Извлекает username из twitter/x ссылки или @username."""
-    url = source_url.strip()
-    for prefix in ["https://twitter.com/", "https://x.com/", "http://twitter.com/", "http://x.com/"]:
-        if url.startswith(prefix):
-            return url[len(prefix):].split("/")[0].split("?")[0]
-    if url.startswith("@"):
-        return url[1:]
-    return url
-
-
-async def fetch_twitter_posts(http_session: aiohttp.ClientSession, source_url: str, limit: int = 10) -> list[dict]:
-    """Парсит твиты через Twitter API v2."""
-    from app.config.settings import settings
-    logger = logging.getLogger(__name__)
-
-    bearer = settings.twitter_bearer_token
-    if not bearer:
-        logger.warning("Twitter Bearer Token not set — skipping Twitter source")
-        return []
-
-    username = _twitter_to_username(source_url)
-    headers = {"Authorization": f"Bearer {bearer}"}
-
-    try:
-        # 1. Получаем user_id по username
-        async with http_session.get(
-            f"{_TWITTER_API_URL}/users/by/username/{username}",
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            if resp.status == 401:
-                logger.error("Twitter API: invalid Bearer Token")
-                return []
-            if resp.status == 404:
-                logger.warning(f"Twitter API: user @{username} not found")
-                return []
-            if resp.status != 200:
-                logger.warning(f"Twitter API: users/by returned {resp.status}")
-                return []
-            data = await resp.json()
-            user_id = data.get("data", {}).get("id")
-            if not user_id:
-                logger.warning(f"Twitter API: no user_id for @{username}")
-                return []
-
-        # 2. Получаем твиты
-        params: dict[str, str | int] = {
-            "max_results": max(5, min(limit, 10)),  # free tier: min=5, max=10
-            "tweet.fields": "created_at,text",
-            "exclude": "retweets,replies",
-        }
-        async with http_session.get(
-            f"{_TWITTER_API_URL}/users/{user_id}/tweets",
-            headers=headers,
-            params=params,
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            if resp.status != 200:
-                body = await resp.text()
-                logger.warning(f"Twitter API: tweets returned {resp.status}: {body[:200]}")
-                return []
-            data = await resp.json()
-
-    except Exception as e:
-        logger.error(f"Twitter API error for @{username}: {e}")
-        return []
-
-    tweets = data.get("data", [])
-    if not tweets:
-        logger.info(f"Twitter @{username}: no tweets returned")
-        return []
-
-    logger.info(f"Twitter API: got {len(tweets)} tweets for @{username}")
-
-    posts = []
-    for tweet in tweets:
-        text = tweet.get("text", "").strip()
-        if not text or len(text) < 15:
-            continue
-        # Убираем t.co ссылки
-        text = re.sub(r"https://t\.co/\S+", "", text).strip()
-        if not text:
-            continue
-
-        tweet_id = tweet.get("id", text[:50])
-        created_at = tweet.get("created_at")
-        post_date = None
-        if created_at:
-            try:
-                post_date = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-            except Exception:
-                pass
-
-        posts.append({
-            "text": text,
-            "hash": _text_hash(text),  # хэш от текста для совпадения с existing_hashes
-            "tweet_id": tweet_id,      # сохраняем id для отладки
-            "date": post_date,
-            "media_url": None,
-            "media_type": None,
-        })
-
-    return posts
 
 
 def _text_hash(text: str) -> str:
@@ -375,6 +267,88 @@ def clean_post(text: str, source_name: str = "", footer_template: str = "") -> s
     return result.strip()
 
 
+async def fetch_rss_posts(http_session: aiohttp.ClientSession, source_url: str, limit: int = 20) -> list[dict]:
+    """Парсит RSS/Atom ленту по URL. Поддерживает RSS 2.0 и Atom."""
+    import xml.etree.ElementTree as ET
+    logger = logging.getLogger(__name__)
+
+    try:
+        async with http_session.get(
+            source_url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; RSS reader)"},
+            timeout=aiohttp.ClientTimeout(total=15),
+        ) as resp:
+            if resp.status != 200:
+                logger.warning(f"RSS {source_url}: HTTP {resp.status}")
+                return []
+            raw = await resp.read()
+    except Exception as e:
+        logger.error(f"RSS fetch error {source_url}: {e}")
+        return []
+
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as e:
+        logger.warning(f"RSS XML parse error {source_url}: {e}")
+        return []
+
+    ns = {"atom": "http://www.w3.org/2005/Atom"}
+    posts = []
+
+    # Detect feed type: RSS 2.0 or Atom
+    tag = root.tag.lower()
+    if "feed" in tag:
+        # Atom feed
+        entries = root.findall("{http://www.w3.org/2005/Atom}entry")[:limit]
+        for entry in entries:
+            title = entry.findtext("{http://www.w3.org/2005/Atom}title", "").strip()
+            summary = entry.findtext("{http://www.w3.org/2005/Atom}summary", "").strip()
+            content_el = entry.find("{http://www.w3.org/2005/Atom}content")
+            content = (content_el.text or "").strip() if content_el is not None else ""
+            body = content or summary
+            # Strip HTML tags from body
+            body = BeautifulSoup(body, "html.parser").get_text(" ", strip=True) if body else ""
+            text = f"{title}\n\n{body}".strip() if body else title
+            published = entry.findtext("{http://www.w3.org/2005/Atom}published", "") or \
+                        entry.findtext("{http://www.w3.org/2005/Atom}updated", "")
+            post_date = None
+            if published:
+                try:
+                    from email.utils import parsedate_to_datetime
+                    post_date = parsedate_to_datetime(published)
+                except Exception:
+                    try:
+                        post_date = datetime.fromisoformat(published.replace("Z", "+00:00"))
+                    except Exception:
+                        pass
+            entry_id = entry.findtext("{http://www.w3.org/2005/Atom}id", text[:50])
+            if text and len(text) >= 20:
+                posts.append({"text": text, "hash": _text_hash(text), "post_id": entry_id, "date": post_date, "media_url": None, "media_type": None})
+    else:
+        # RSS 2.0
+        channel = root.find("channel")
+        items = (channel.findall("item") if channel is not None else root.findall(".//item"))[:limit]
+        for item in items:
+            title = (item.findtext("title") or "").strip()
+            desc = (item.findtext("description") or "").strip()
+            # Strip HTML from description
+            desc = BeautifulSoup(desc, "html.parser").get_text(" ", strip=True) if desc else ""
+            text = f"{title}\n\n{desc}".strip() if desc else title
+            pub_date = item.findtext("pubDate", "")
+            post_date = None
+            if pub_date:
+                try:
+                    from email.utils import parsedate_to_datetime
+                    post_date = parsedate_to_datetime(pub_date)
+                except Exception:
+                    pass
+            guid = item.findtext("guid", "") or item.findtext("link", text[:50])
+            if text and len(text) >= 20:
+                posts.append({"text": text, "hash": _text_hash(text), "post_id": guid, "date": post_date, "media_url": None, "media_type": None})
+
+    return posts
+
+
 async def fetch_channel_posts(session: aiohttp.ClientSession, source_url: str, limit: int = 20) -> list[dict]:
     url = _channel_to_url(source_url)
     headers = {
@@ -454,13 +428,13 @@ async def parse_source(
     http_session: aiohttp.ClientSession,
     is_initial: bool = False,
 ) -> int:
-    if source.source_type not in (SourceType.TELEGRAM, SourceType.TWITTER):
+    if source.source_type not in (SourceType.TELEGRAM, SourceType.RSS):
         return 0
 
     limit = 20 if is_initial else 5
 
-    if source.source_type == SourceType.TWITTER:
-        posts = await fetch_twitter_posts(http_session, source.source_url, limit=limit)
+    if source.source_type == SourceType.RSS:
+        posts = await fetch_rss_posts(http_session, source.source_url, limit=limit)
     else:
         posts = await fetch_channel_posts(http_session, source.source_url, limit=limit)
 
@@ -494,6 +468,16 @@ async def parse_source(
         if post_id and post_id in existing_post_ids:
             log.debug(f"Source {source.name}: skipped known post_id {post_id}")
             continue
+
+        # Фильтр по возрасту: пропускаем посты старше 3 дней
+        post_date = post.get("date")
+        if post_date is not None:
+            cutoff = datetime.now(timezone.utc) - timedelta(days=3)
+            if post_date.tzinfo is None:
+                post_date = post_date.replace(tzinfo=timezone.utc)
+            if post_date < cutoff:
+                log.debug(f"Source {source.name}: skipped old post ({post_date})")
+                continue
 
         # Проверяем по хэшу текста (для Twitter и старых записей без post_id)
         if post["hash"] in existing_hashes:
@@ -624,8 +608,8 @@ async def run_parser(session_factory: async_sessionmaker, bot=None, admin_ids: O
                     count = await parse_source(db_session, fresh_source, http_session)
                     if count:
                         total_new += count
-                    elif fresh_source.source_type == SourceType.TWITTER:
-                        logger.info(f"Twitter {fresh_source.name}: 0 posts (nitter returned nothing)")
+                    elif fresh_source.source_type == SourceType.RSS:
+                        logger.info(f"RSS {fresh_source.name}: 0 new posts")
                 except Exception as e:
                     logger.error(f"Error parsing {source.name} ({source.source_type}): {e}", exc_info=True)
             await asyncio.sleep(2)

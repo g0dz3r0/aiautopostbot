@@ -12,9 +12,10 @@ PLAN_LIMITS: dict[SubscriptionPlan, dict] = {
     SubscriptionPlan.FREE: {
         "name": "Free",
         "price_monthly": Decimal("0"),
-        "max_channels": 0,       # нельзя постить
-        "max_sources": 0,        # нельзя добавлять источники
+        "max_channels": 0,
+        "max_sources": 0,
         "max_posts_per_month": 0,
+        "max_posts_per_day_per_channel": 9999,
     },
     SubscriptionPlan.STARTER: {
         "name": "Базовый",
@@ -22,6 +23,7 @@ PLAN_LIMITS: dict[SubscriptionPlan, dict] = {
         "max_channels": 1,
         "max_sources": 5,
         "max_posts_per_month": 100,
+        "max_posts_per_day_per_channel": 9999,
     },
     SubscriptionPlan.PRO: {
         "name": "Про",
@@ -29,6 +31,7 @@ PLAN_LIMITS: dict[SubscriptionPlan, dict] = {
         "max_channels": 5,
         "max_sources": 20,
         "max_posts_per_month": 500,
+        "max_posts_per_day_per_channel": 9999,
     },
     SubscriptionPlan.BUSINESS: {
         "name": "Безлимит",
@@ -36,6 +39,7 @@ PLAN_LIMITS: dict[SubscriptionPlan, dict] = {
         "max_channels": 9999,
         "max_sources": 9999,
         "max_posts_per_month": 9999,
+        "max_posts_per_day_per_channel": 9999,
     },
 }
 

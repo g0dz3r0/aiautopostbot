@@ -621,7 +621,7 @@ async def process_footer_text(message: Message, state: FSMContext, session: Asyn
         project.channel_footers = json.dumps(footers) if footers else None
         await session.commit()
         await state.clear()
-        await message.answer(f"✅ Футер для <b>{ch}</b> сброшен на дефолтный.")
+        await message.answer(f"✅ Футер для <b>{_html.escape(ch)}</b> сброшен на дефолтный.")
         return
 
     # Сохраняем новый футер
@@ -630,11 +630,20 @@ async def process_footer_text(message: Message, state: FSMContext, session: Asyn
     await session.commit()
     await state.clear()
 
-    await message.answer(
-        f"✅ Футер для <b>{ch}</b> сохранён!\n\n"
-        f"<b>Предпросмотр:</b>\n{text.replace('{source}', 'ИмяИсточника')}",
-        parse_mode="HTML",
-    )
+    import re as _re2
+    from app.services.publisher_service import sanitize_html
+    preview = sanitize_html(text.replace('{source}', 'ИмяИсточника'))
+    try:
+        await message.answer(
+            f"✅ Футер для <b>{_html.escape(ch)}</b> сохранён!\n\n"
+            f"<b>Предпросмотр:</b>\n{preview}",
+            parse_mode="HTML",
+        )
+    except Exception:
+        plain_preview = _re2.sub(r'<[^>]+>', '', preview)
+        await message.answer(
+            f"✅ Футер для {ch} сохранён!\n\nПредпросмотр:\n{plain_preview}",
+        )
 
 @router.message(F.text == "➕ Добавить источник")
 async def add_source_start(message: Message, state: FSMContext, session: AsyncSession, user: User, project: Project):
@@ -660,7 +669,7 @@ async def add_source_start(message: Message, state: FSMContext, session: AsyncSe
         for s in sources:
             text += f"{emojis.get(s.status, '•')} {s.name}\n"
 
-    text += "\n\nОтправь ссылку на источник:\n• <code>@channel</code>\n• <code>https://t.me/channel</code>\n• <code>https://twitter.com/username</code> или <code>https://x.com/username</code>\n• <code>https://example.com/rss.xml</code>"
+    text += "\n\nОтправь ссылку на источник:\n• <code>@channel</code>\n• <code>https://t.me/channel</code>\n• <code>https://example.com/rss.xml</code>"
 
     await message.answer(text)
     await state.set_state(AddSourceState.waiting_link)
@@ -689,9 +698,6 @@ async def process_source_link(message: Message, state: FSMContext, session: Asyn
         if _re.match(r"^(@[A-Za-z0-9_]+|https?://t\.me/[A-Za-z0-9_]+|t\.me/[A-Za-z0-9_]+)$", link):
             name = link.replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").replace("@", "").split("/")[0]
             return (SourceType.TELEGRAM, name, link if link.startswith("http") else f"@{name}" if link.startswith("@") else link)
-        if _re.match(r"^(https?://)?(www\.)?(twitter\.com|x\.com)/[A-Za-z0-9_]+/?$", link):
-            name = link.rstrip("/").split("/")[-1].replace("@", "")
-            return (SourceType.TWITTER, f"𝕏 {name}", link)
         if _re.match(r"^https?://\S+", link) and "t.me" not in link:
             return (SourceType.RSS, link[:50], link)
         return None
@@ -719,7 +725,6 @@ async def process_source_link(message: Message, state: FSMContext, session: Asyn
         await message.answer(
             "⚠️ Не похоже на ссылку.\n\n"
             "Отправь:\n• <code>@channel</code>\n• <code>https://t.me/channel</code>\n"
-            "• <code>https://twitter.com/username</code>\n"
             "• <code>https://example.com/rss.xml</code>\n\n"
             "Можно несколько через перенос строки:\n"
             "<code>@channel1\n@channel2\n@channel3</code>\n\n"
@@ -1126,7 +1131,10 @@ async def _show_queue_page(
         header_msg = f"📝 Показано <b>{start}–{end}</b> из <b>{total}</b> постов на проверке"
     else:
         header_msg = f"📝 Постов на проверке: <b>{total}</b>"
-    await message.answer(header_msg)
+    header_kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🗑 Удалить все посты", callback_data="queue_delete_all:confirm")
+    ]])
+    await message.answer(header_msg, reply_markup=header_kb)
 
     for draft in drafts:
         display_text = _build_post_display(draft, sources_map)
@@ -1157,6 +1165,53 @@ async def _show_queue_page(
             f"<i>Показано {start}–{end} из {total} постов.</i>",
             reply_markup=next_kb,
         )
+
+
+@router.callback_query(F.data == "queue_delete_all:confirm")
+async def cb_queue_delete_all_confirm(
+    callback: CallbackQuery, session: AsyncSession, project: Project
+):
+    assert isinstance(callback.message, Message)
+    await callback.answer()
+    total = await session.scalar(
+        select(func.count(PostDraft.id)).where(
+            PostDraft.project_id == project.id, PostDraft.status == PostStatus.PENDING_APPROVAL
+        )
+    ) or 0
+    if total == 0:
+        await callback.message.edit_text("📝 Очередь уже пуста.")
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=f"✅ Да, удалить все {total} постов", callback_data="queue_delete_all:do"),
+        InlineKeyboardButton(text="❌ Отмена", callback_data="queue_delete_all:cancel"),
+    ]])
+    await callback.message.edit_text(
+        f"⚠️ Удалить все <b>{total}</b> постов из очереди?\n\nЭто действие нельзя отменить.",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(F.data == "queue_delete_all:do")
+async def cb_queue_delete_all_do(
+    callback: CallbackQuery, session: AsyncSession, project: Project
+):
+    assert isinstance(callback.message, Message)
+    await callback.answer()
+    result = await session.execute(
+        delete(PostDraft).where(
+            PostDraft.project_id == project.id, PostDraft.status == PostStatus.PENDING_APPROVAL
+        )
+    )
+    await session.commit()
+    deleted = result.rowcount
+    await callback.message.edit_text(f"🗑 Удалено <b>{deleted}</b> постов из очереди.")
+
+
+@router.callback_query(F.data == "queue_delete_all:cancel")
+async def cb_queue_delete_all_cancel(callback: CallbackQuery):
+    assert isinstance(callback.message, Message)
+    await callback.answer()
+    await callback.message.edit_text("❌ Отмена. Посты не удалены.")
 
 
 @router.callback_query(F.data.startswith("queue_page:"))
@@ -1490,7 +1545,7 @@ async def cb_preview(callback: CallbackQuery, session: AsyncSession, project: Pr
     import json as _j
     import re as _re
     from aiogram.types import BufferedInputFile, LinkPreviewOptions
-    from app.services.publisher_service import _download_media
+    from app.services.publisher_service import _download_media, sanitize_html
     from app.services.image_service import process_image
 
     # Определяем первый канал проекта (для footer и watermark)
@@ -1524,7 +1579,9 @@ async def cb_preview(callback: CallbackQuery, session: AsyncSession, project: Pr
             if len(parts_t) > 1:
                 base_clean = '\n\n'.join(parts_t[:-1]).strip()
         channel_footer = footers[first_channel].replace("{source}", source_name)
-        text = f"{base_clean}\n\n{channel_footer}"
+        text = sanitize_html(f"{base_clean}\n\n{channel_footer}")
+    else:
+        text = sanitize_html(text)
 
     # Watermark канала
     channel_watermarks: dict = {}
@@ -1592,10 +1649,19 @@ async def cb_preview(callback: CallbackQuery, session: AsyncSession, project: Pr
                     link_preview_options=LinkPreviewOptions(is_disabled=True),
                 )
         except Exception:
-            await callback.message.answer(
-                text, parse_mode="HTML",
-                link_preview_options=LinkPreviewOptions(is_disabled=True),
-            )
+            # Media failed — send text-only with HTML formatting
+            try:
+                await callback.message.answer(
+                    text, parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+            except Exception:
+                import re as _re2
+                plain = _re2.sub(r'<[^>]+>', '', text)
+                await callback.message.answer(
+                    plain,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
     else:
         await callback.message.answer(
             text, parse_mode="HTML",
@@ -1630,13 +1696,14 @@ async def cb_toggle_original(callback: CallbackQuery, session: AsyncSession, pro
 
     await callback.answer()
 
+    from app.services.publisher_service import sanitize_html as _sh
     if currently_showing_original:
         # Сейчас показан оригинал → переключаем на AI версию
-        text = ai or orig
+        text = _sh(ai or orig)
         kb = kb_moderation(draft_id, has_media=has_media, show_original=False)
     else:
         # Сейчас показана AI версия → переключаем на оригинал
-        text = f"📄 <b>Оригинал:</b>\n{orig[:3500]}"
+        text = f"📄 <b>Оригинал:</b>\n{_sh(orig[:3500])}"
         kb = kb_moderation(draft_id, has_media=has_media, show_original=True)
 
     try:
@@ -1801,11 +1868,12 @@ async def show_my_sources(message: Message, session: AsyncSession, user: User, p
             callback_data=f"del_source:{source.id}"
         )])
 
+        import html as _html
         await message.answer(
-            f"{emoji} <b>{source.name}</b>\n"
-            f"🔗 <code>{source.source_url}</code>\n"
+            f"{emoji} <b>{_html.escape(source.name)}</b>\n"
+            f"🔗 <code>{_html.escape(source.source_url)}</code>\n"
             f"📥 Собрано: {collected} постов\n"
-            f"➡️ Публикация: {channel_text}",
+            f"➡️ Публикация: {_html.escape(channel_text)}",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         )
 
@@ -1855,9 +1923,10 @@ async def cb_toggle_source(callback: CallbackQuery, session: AsyncSession, proje
         await callback.answer("Нельзя изменить статус — источник в состоянии ошибки", show_alert=True)
         return
     await session.commit()
+    import html as _html
     await callback.answer(f"{action_msg}: {source.name}", show_alert=True)
     try:
-        await callback.message.edit_text(f"{action_msg}: <b>{source.name}</b>")
+        await callback.message.edit_text(f"{action_msg}: <b>{_html.escape(source.name)}</b>")
     except Exception:
         pass
 
@@ -1895,9 +1964,10 @@ async def cb_source_ai(callback: CallbackQuery, session: AsyncSession, project: 
     if source.custom_prompt or source.default_style:
         style_buttons.append([InlineKeyboardButton(text="🔄 Сбросить (авто)", callback_data=f"src_reset_ai:{source_id}")])
 
+    import html as _html
     await callback.answer()
     await callback.message.answer(
-        f"🤖 <b>AI стиль для {source.name}</b>{current}\n\n"
+        f"🤖 <b>AI стиль для {_html.escape(source.name)}</b>{current}\n\n"
         f"Выбери стандартный стиль или задай свой промпт:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=style_buttons)
     )

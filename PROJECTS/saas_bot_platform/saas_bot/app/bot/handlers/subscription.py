@@ -18,15 +18,17 @@ from app.services.subscription_service import PLAN_LIMITS, subscription_service
 
 async def _notify_admins_payment(bot, user: User, plan_name: str, amount: str, method: str):
     """Уведомляем всех супер-админов о новом платеже."""
+    import html as _html
     from app.config.settings import settings
-    name = user.full_name or user.username or f"ID:{user.telegram_id}"
+    name = _html.escape(user.full_name or user.username or f"ID:{user.telegram_id}")
+    username = _html.escape(user.username or "—")
     text = (
         f"💰 <b>Новый платёж!</b>\n\n"
-        f"👤 Пользователь: {name} (@{user.username or '—'})"
+        f"👤 Пользователь: {name} (@{username})"
         f" [<code>{user.telegram_id}</code>]\n"
-        f"📦 План: <b>{plan_name}</b>\n"
-        f"💵 Сумма: <b>{amount}</b>\n"
-        f"💳 Метод: {method}"
+        f"📦 План: <b>{_html.escape(plan_name)}</b>\n"
+        f"💵 Сумма: <b>{_html.escape(amount)}</b>\n"
+        f"💳 Метод: {_html.escape(method)}"
     )
     for admin_id in settings.super_admin_list:
         try:
