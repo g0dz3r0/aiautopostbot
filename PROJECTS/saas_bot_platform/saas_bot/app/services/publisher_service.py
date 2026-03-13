@@ -294,6 +294,7 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
 async def publish_pending(bot: Bot, session_factory: async_sessionmaker) -> int:
     """Публикует все одобренные посты, с учётом расписания и интервала проекта."""
     from datetime import timedelta
+    from app.db.models import User as _User
 
     async with session_factory() as session:
         result = await session.execute(
@@ -302,6 +303,9 @@ async def publish_pending(bot: Bot, session_factory: async_sessionmaker) -> int:
         drafts = list(result.scalars().all())
 
     published = 0
+    # Собираем статистику по проектам для батчевого уведомления
+    published_by_project: dict[int, dict] = {}  # project_id -> {count, channel, user_tg_id}
+
     for draft in drafts:
         async with session_factory() as session:
             result = await session.execute(
@@ -347,5 +351,34 @@ async def publish_pending(bot: Bot, session_factory: async_sessionmaker) -> int:
             ok = await publish_post(bot, session, fresh)
             if ok:
                 published += 1
+                # Собираем для уведомления
+                if project.id not in published_by_project:
+                    # Получаем telegram_id пользователя
+                    user_res = await session.execute(
+                        select(_User).where(_User.id == project.user_id)
+                    )
+                    pub_user = user_res.scalar_one_or_none()
+                    published_by_project[project.id] = {
+                        "count": 0,
+                        "channel": fresh.published_to_channel or "",
+                        "user_tg_id": pub_user.telegram_id if pub_user else None,
+                    }
+                published_by_project[project.id]["count"] += 1
+
+    # Отправляем батчевые уведомления пользователям
+    for proj_id, info in published_by_project.items():
+        if not info["user_tg_id"] or not info["count"]:
+            continue
+        count = info["count"]
+        channel = info["channel"] or "канал"
+        try:
+            await bot.send_message(
+                info["user_tg_id"],
+                f"✅ Опубликовано <b>{count}</b> {'пост' if count == 1 else 'поста' if count < 5 else 'постов'} "
+                f"в <code>{channel}</code>",
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            logger.debug(f"Publish notify failed for user {info['user_tg_id']}: {e}")
 
     return published

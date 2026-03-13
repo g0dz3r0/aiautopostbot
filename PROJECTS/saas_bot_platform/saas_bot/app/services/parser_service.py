@@ -651,6 +651,11 @@ async def run_parser(session_factory: async_sessionmaker, bot=None, admin_ids: O
         return
 
     total_new = 0
+    # Собираем новые посты по проектам для уведомлений юзерам
+    new_by_project: dict[int, int] = {}
+    # Сломанные источники: project_id -> [source_name]
+    failed_by_project: dict[int, list[str]] = {}
+
     async with aiohttp.ClientSession() as http_session:
         for source in sources:
             async with session_factory() as db_session:
@@ -659,7 +664,6 @@ async def run_parser(session_factory: async_sessionmaker, bot=None, admin_ids: O
                 if not fresh_source:
                     continue
                 try:
-                    # Загружаем groq_api_key пользователя через Project
                     user_groq_key: Optional[str] = None
                     proj_result = await db_session.execute(
                         select(Project).where(Project.id == fresh_source.project_id)
@@ -676,21 +680,89 @@ async def run_parser(session_factory: async_sessionmaker, bot=None, admin_ids: O
                     count = await parse_source(db_session, fresh_source, http_session, user_groq_key=user_groq_key)
                     if count:
                         total_new += count
+                        new_by_project[fresh_source.project_id] = new_by_project.get(fresh_source.project_id, 0) + count
                     elif fresh_source.source_type == SourceType.RSS:
                         logger.info(f"RSS {fresh_source.name}: 0 new posts")
+
+                    # Проверяем не сломан ли источник (нет постов >24ч)
+                    if bot and fresh_source.last_parsed_at:
+                        last_ok = fresh_source.last_parsed_at
+                        if last_ok.tzinfo is None:
+                            last_ok = last_ok.replace(tzinfo=timezone.utc)
+                        # Если источник никогда не давал постов за всё время работы — не спамим
+                        if fresh_source.total_collected and fresh_source.total_collected > 0:
+                            hours_silent = (datetime.now(timezone.utc) - last_ok).total_seconds() / 3600
+                            # Считаем "сломанным" если нет ответа >24ч
+                            if hours_silent > 24 and count == 0:
+                                pid = fresh_source.project_id
+                                if pid not in failed_by_project:
+                                    failed_by_project[pid] = []
+                                failed_by_project[pid].append(fresh_source.name)
+
                 except Exception as e:
                     logger.error(f"Error parsing {source.name} ({source.source_type}): {e}", exc_info=True)
             await asyncio.sleep(2)
 
-    if total_new > 0 and bot and admin_ids:
+    if not bot:
+        return
+
+    # Уведомляем admin
+    if total_new > 0 and admin_ids:
         for admin_id in admin_ids:
             try:
                 await bot.send_message(
                     admin_id,
-                    f"\U0001f514 <b>{total_new} \u043d\u043e\u0432\u044b\u0445 \u043f\u043e\u0441\u0442\u043e\u0432</b> \u0432 \u043e\u0447\u0435\u0440\u0435\u0434\u0438 \u043d\u0430 \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0443"
+                    f"🔔 <b>{total_new} новых постов</b> в очереди на проверку",
+                    parse_mode="HTML",
                 )
             except Exception as e:
-                logger.error(f"Notify failed: {e}")
+                logger.error(f"Notify admin failed: {e}")
+
+    # Уведомляем каждого юзера о новых постах в его очереди
+    if new_by_project:
+        async with session_factory() as db_session:
+            for project_id, count in new_by_project.items():
+                try:
+                    proj_res = await db_session.execute(select(Project).where(Project.id == project_id))
+                    proj = proj_res.scalar_one_or_none()
+                    if not proj:
+                        continue
+                    user_res = await db_session.execute(select(User).where(User.id == proj.user_id))
+                    proj_user = user_res.scalar_one_or_none()
+                    if not proj_user or (admin_ids and proj_user.telegram_id in admin_ids):
+                        continue  # не дублируем уведомление для admin
+                    word = "пост" if count == 1 else "поста" if count < 5 else "постов"
+                    await bot.send_message(
+                        proj_user.telegram_id,
+                        f"🔔 <b>{count} новых {word}</b> в очереди на проверку\n"
+                        f"Нажми 📝 Очередь постов чтобы просмотреть.",
+                        parse_mode="HTML",
+                    )
+                except Exception as e:
+                    logger.debug(f"Notify user queue failed: {e}")
+
+    # Уведомляем юзеров о сломанных источниках (не чаще 1 раза в 24ч — контролируется через hours_silent)
+    if failed_by_project:
+        async with session_factory() as db_session:
+            for project_id, source_names in failed_by_project.items():
+                try:
+                    proj_res = await db_session.execute(select(Project).where(Project.id == project_id))
+                    proj = proj_res.scalar_one_or_none()
+                    if not proj:
+                        continue
+                    user_res = await db_session.execute(select(User).where(User.id == proj.user_id))
+                    proj_user = user_res.scalar_one_or_none()
+                    if not proj_user:
+                        continue
+                    names = ", ".join(f"<b>{n}</b>" for n in source_names[:3])
+                    await bot.send_message(
+                        proj_user.telegram_id,
+                        f"⚠️ Источник {names} не даёт новых постов уже 24 часа.\n"
+                        f"Проверь что канал/RSS активен и доступен.",
+                        parse_mode="HTML",
+                    )
+                except Exception as e:
+                    logger.debug(f"Notify source fail failed: {e}")
 
 
 async def initial_parse_source(source_id: int, session_factory: async_sessionmaker) -> int:
