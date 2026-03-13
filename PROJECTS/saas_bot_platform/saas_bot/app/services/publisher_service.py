@@ -243,62 +243,43 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
             elif media_file_id:
                 media_input = media_file_id
 
-            # Try userbot first (supports premium emoji)
-            sent_msg_id = None
-            userbot_ok = False
-            if proj_user and getattr(proj_user, "userbot_enabled", False) and getattr(proj_user, "userbot_session", None):
-                from app.services import userbot_service
-                sent_msg_id = await userbot_service.send_via_userbot(
-                    session_string=proj_user.userbot_session,
-                    channel=channel,
-                    text=channel_text,
-                    photo_bytes=raw_media_bytes if raw_media_bytes else None,
-                    media_type=media_type,
-                )
-                if sent_msg_id:
-                    userbot_ok = True
-                    logger.info(f"[userbot] Published draft {draft.id} to {channel}")
-
             sent_msg = None
-            if not userbot_ok:
-                if media_input:
-                    try:
-                        if media_type == "video":
-                            sent_msg = await bot.send_video(
-                                chat_id=channel, video=media_input,
-                                caption=channel_text, parse_mode="HTML"
-                            )
-                        elif media_type == "animation":
-                            sent_msg = await bot.send_animation(
-                                chat_id=channel, animation=media_input,
-                                caption=channel_text, parse_mode="HTML"
-                            )
-                        else:
-                            sent_msg = await bot.send_photo(
-                                chat_id=channel, photo=media_input,
-                                caption=channel_text, parse_mode="HTML"
-                            )
-                    except Exception as media_err:
-                        logger.error(f"Media send failed ({channel}): {media_err}, fallback to text")
-                        sent_msg = await bot.send_message(
-                            chat_id=channel, text=channel_text,
-                            parse_mode="HTML",
-                            link_preview_options=LinkPreviewOptions(is_disabled=True),
+            if media_input:
+                try:
+                    if media_type == "video":
+                        sent_msg = await bot.send_video(
+                            chat_id=channel, video=media_input,
+                            caption=channel_text, parse_mode="HTML"
                         )
-                else:
+                    elif media_type == "animation":
+                        sent_msg = await bot.send_animation(
+                            chat_id=channel, animation=media_input,
+                            caption=channel_text, parse_mode="HTML"
+                        )
+                    else:
+                        sent_msg = await bot.send_photo(
+                            chat_id=channel, photo=media_input,
+                            caption=channel_text, parse_mode="HTML"
+                        )
+                except Exception as media_err:
+                    logger.error(f"Media send failed ({channel}): {media_err}, fallback to text")
                     sent_msg = await bot.send_message(
                         chat_id=channel, text=channel_text,
                         parse_mode="HTML",
                         link_preview_options=LinkPreviewOptions(is_disabled=True),
                     )
-                logger.info(f"Published draft {draft.id} to {channel}")
+            else:
+                sent_msg = await bot.send_message(
+                    chat_id=channel, text=channel_text,
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+            logger.info(f"Published draft {draft.id} to {channel}")
             if not success:
                 draft.published_to_channel = channel  # сохраняем первый канал
-                draft.published_at = datetime.now(timezone.utc)
-                if userbot_ok and sent_msg_id:
-                    draft.published_message_id = sent_msg_id
-                elif sent_msg:
+                if sent_msg:
                     draft.published_message_id = sent_msg.message_id
+                    draft.published_at = datetime.now(timezone.utc)
             success = True
         except Exception as e:
             logger.error(f"Failed to publish to {channel}: {e}")
