@@ -519,12 +519,22 @@ async def parse_source(
             log.debug(f"Source {source.name}: skipped known post_id {post_id}")
             continue
 
-        # Фильтр по возрасту: пропускаем посты старше 3 дней
+        # Фильтр по возрасту
+        # На обычных запусках — принимаем только посты новее last_parsed_at (с буфером 2ч)
+        # На начальном парсинге — принимаем посты до 3 дней назад
         post_date = post.get("date")
         if post_date is not None:
-            cutoff = datetime.now(timezone.utc) - timedelta(days=3)
             if post_date.tzinfo is None:
                 post_date = post_date.replace(tzinfo=timezone.utc)
+            if is_initial:
+                cutoff = datetime.now(timezone.utc) - timedelta(days=3)
+            elif source.last_parsed_at:
+                lp = source.last_parsed_at
+                if lp.tzinfo is None:
+                    lp = lp.replace(tzinfo=timezone.utc)
+                cutoff = lp - timedelta(hours=2)  # буфер 2ч на случай задержек
+            else:
+                cutoff = datetime.now(timezone.utc) - timedelta(days=1)
             if post_date < cutoff:
                 log.debug(f"Source {source.name}: skipped old post ({post_date})")
                 continue
