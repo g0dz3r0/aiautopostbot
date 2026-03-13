@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     # Platform fee charged on every order (%)
     platform_fee_rate: float = 5.0
 
+    # Pyrogram userbot (https://my.telegram.org)
+    telegram_api_id: str = ""
+    telegram_api_hash: str = ""
+
     # JWT secret — отдельный ключ, не bot_token
     jwt_secret: str = ""
 

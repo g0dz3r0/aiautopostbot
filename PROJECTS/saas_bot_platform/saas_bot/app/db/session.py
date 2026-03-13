@@ -49,6 +49,9 @@ async def init_db() -> None:
             "ALTER TABLE \"user\" ADD COLUMN IF NOT EXISTS groq_api_key VARCHAR(200)",
             "ALTER TABLE project ADD COLUMN IF NOT EXISTS schedule_utc_offset INTEGER DEFAULT 3",
             "ALTER TABLE project ADD COLUMN IF NOT EXISTS min_post_interval INTEGER DEFAULT 30",
+            "ALTER TABLE \"user\" ADD COLUMN IF NOT EXISTS userbot_session TEXT",
+            "ALTER TABLE \"user\" ADD COLUMN IF NOT EXISTS userbot_phone VARCHAR(20)",
+            "ALTER TABLE \"user\" ADD COLUMN IF NOT EXISTS userbot_enabled BOOLEAN DEFAULT FALSE",
         ]:
             await conn.execute(text(stmt))
 

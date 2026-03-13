@@ -138,6 +138,9 @@ class User(Base):
     referral_rewarded : Mapped[bool]    = mapped_column(Boolean, default=False)  # уже получил награду за реферала
     language    : Mapped[Optional[str]] = mapped_column(String(5), nullable=True, server_default="ru")  # ru / en
     groq_api_key: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)  # пользовательский Groq API key
+    userbot_session : Mapped[Optional[str]] = mapped_column(Text, nullable=True)   # Pyrogram StringSession
+    userbot_phone   : Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    userbot_enabled : Mapped[bool]          = mapped_column(Boolean, default=False)
     created_at  : Mapped[datetime]      = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at  : Mapped[datetime]      = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 

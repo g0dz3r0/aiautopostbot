@@ -172,6 +172,9 @@ class SettingsState(StatesGroup):
     waiting_blacklist = State()
     waiting_interval = State()
     waiting_timezone = State()
+    waiting_userbot_phone = State()
+    waiting_userbot_code = State()
+    waiting_userbot_password = State()
 
 
 class AddChannelState(StatesGroup):
@@ -2421,12 +2424,14 @@ def _settings_kb(lang: str = "ru") -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="🕐 Интервал между постами", callback_data="settings:interval")],
             [InlineKeyboardButton(text="🌍 Часовой пояс",          callback_data="settings:timezone")],
             [InlineKeyboardButton(text="🚫 Черный список слов",    callback_data="settings:blacklist")],
+            [InlineKeyboardButton(text="👤 Юзербот (Premium emoji)", callback_data="settings:userbot")],
         ])
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⏰ Publication schedule",  callback_data="settings:schedule")],
         [InlineKeyboardButton(text="🕐 Interval between posts", callback_data="settings:interval")],
         [InlineKeyboardButton(text="🌍 Timezone",              callback_data="settings:timezone")],
         [InlineKeyboardButton(text="🚫 Keyword blacklist",     callback_data="settings:blacklist")],
+        [InlineKeyboardButton(text="👤 Userbot (Premium emoji)", callback_data="settings:userbot")],
     ])
 
 
@@ -2708,6 +2713,187 @@ async def process_timezone(message: Message, state: FSMContext, session: AsyncSe
     await state.clear()
     tz_str = f"UTC+{offset}" if offset >= 0 else f"UTC{offset}"
     await message.answer(f"✅ Часовой пояс сохранён: <b>{tz_str}</b>")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 👤 ЮЗЕРБОТ
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.callback_query(F.data == "settings:userbot")
+async def cb_settings_userbot(callback: CallbackQuery, user: User):
+    from app.services import userbot_service as _ubs
+    assert isinstance(callback.message, Message)
+    await callback.answer()
+
+    enabled = getattr(user, "userbot_enabled", False)
+    phone = getattr(user, "userbot_phone", None)
+    has_session = bool(getattr(user, "userbot_session", None))
+    api_ok = _ubs.is_available()
+
+    if not api_ok:
+        await callback.message.answer(
+            "⚠️ <b>Юзербот недоступен</b>\n\n"
+            "Администратор не настроил Telegram API ID/Hash.\n"
+            "Для работы юзербота нужно добавить в <code>.env</code>:\n"
+            "<code>TELEGRAM_API_ID=...</code>\n"
+            "<code>TELEGRAM_API_HASH=...</code>\n\n"
+            "Получить на <b>my.telegram.org</b> → API development tools.",
+            parse_mode="HTML",
+        )
+        return
+
+    status = "🟢 Подключён" if (has_session and enabled) else ("⚪ Подключён (выключен)" if has_session else "🔴 Не подключён")
+    phone_str = f"\nАккаунт: <code>{phone}</code>" if phone else ""
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="🔌 Подключить аккаунт",
+            callback_data="userbot:connect",
+        )],
+    ] if not has_session else [
+        [InlineKeyboardButton(
+            text="✅ Включить" if not enabled else "⏸ Выключить",
+            callback_data="userbot:toggle",
+        )],
+        [InlineKeyboardButton(text="🗑 Отключить аккаунт", callback_data="userbot:disconnect")],
+    ])
+
+    await callback.message.answer(
+        f"👤 <b>Юзербот</b>\n\n"
+        f"Статус: <b>{status}</b>{phone_str}\n\n"
+        f"Юзербот отправляет посты от твоего Telegram аккаунта.\n"
+        f"Если у тебя <b>Telegram Premium</b> — посты будут с премиум эмодзи.\n\n"
+        f"⚠️ Аккаунт должен быть администратором канала.",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "userbot:connect")
+async def cb_userbot_connect(callback: CallbackQuery, state: FSMContext):
+    assert isinstance(callback.message, Message)
+    await callback.answer()
+    await state.set_state(SettingsState.waiting_userbot_phone)
+    await callback.message.answer(
+        "📱 <b>Подключение юзербота</b>\n\n"
+        "Введи номер телефона своего Telegram аккаунта в формате:\n"
+        "<code>+79001234567</code>\n\n"
+        "/cancel для отмены.",
+        parse_mode="HTML",
+    )
+
+
+@router.message(SettingsState.waiting_userbot_phone, F.text)
+async def process_userbot_phone(message: Message, state: FSMContext, user: User):
+    text = (message.text or "").strip()
+    if text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+    phone = text if text.startswith("+") else f"+{text}"
+    from app.services import userbot_service as _ubs
+    await message.answer("⏳ Отправляю код...")
+    code_hash = await _ubs.start_auth(user.telegram_id, phone)
+    if not code_hash:
+        await state.clear()
+        await message.answer(
+            "❌ Не удалось отправить код. Проверь номер телефона и попробуй снова."
+        )
+        return
+    await state.update_data(userbot_phone=phone)
+    await state.set_state(SettingsState.waiting_userbot_code)
+    await message.answer(
+        "📨 Код отправлен на твой Telegram.\n\n"
+        "Введи код (5 цифр, без пробелов):\n"
+        "/cancel для отмены.",
+    )
+
+
+@router.message(SettingsState.waiting_userbot_code, F.text)
+async def process_userbot_code(message: Message, state: FSMContext, session: AsyncSession, user: User):
+    text = (message.text or "").strip().replace(" ", "")
+    if text == "/cancel":
+        from app.services import userbot_service as _ubs
+        await _ubs.cancel_auth(user.telegram_id)
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+    from app.services import userbot_service as _ubs
+    session_str, needs_2fa = await _ubs.confirm_code(user.telegram_id, text)
+    if needs_2fa:
+        await state.set_state(SettingsState.waiting_userbot_password)
+        await message.answer(
+            "🔐 Введи пароль двухфакторной аутентификации:\n"
+            "/cancel для отмены.",
+        )
+        return
+    if not session_str:
+        await state.clear()
+        await message.answer("❌ Неверный код или ошибка. Попробуй снова через /start.")
+        return
+    data = await state.get_data()
+    phone = data.get("userbot_phone", "")
+    user.userbot_session = session_str
+    user.userbot_phone = phone
+    user.userbot_enabled = True
+    await session.commit()
+    await state.clear()
+    await message.answer(
+        f"✅ <b>Юзербот подключён!</b>\n\n"
+        f"Аккаунт: <code>{phone}</code>\n"
+        f"Теперь посты будут отправляться от твоего аккаунта.",
+        parse_mode="HTML",
+    )
+
+
+@router.message(SettingsState.waiting_userbot_password, F.text)
+async def process_userbot_password(message: Message, state: FSMContext, session: AsyncSession, user: User):
+    text = (message.text or "").strip()
+    if text == "/cancel":
+        from app.services import userbot_service as _ubs
+        await _ubs.cancel_auth(user.telegram_id)
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+    from app.services import userbot_service as _ubs
+    session_str = await _ubs.confirm_password(user.telegram_id, text)
+    if not session_str:
+        await state.clear()
+        await message.answer("❌ Неверный пароль или ошибка. Попробуй снова.")
+        return
+    data = await state.get_data()
+    phone = data.get("userbot_phone", "")
+    user.userbot_session = session_str
+    user.userbot_phone = phone
+    user.userbot_enabled = True
+    await session.commit()
+    await state.clear()
+    await message.answer(
+        f"✅ <b>Юзербот подключён!</b>\n\n"
+        f"Аккаунт: <code>{phone}</code>",
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "userbot:toggle")
+async def cb_userbot_toggle(callback: CallbackQuery, session: AsyncSession, user: User):
+    assert isinstance(callback.message, Message)
+    await callback.answer()
+    user.userbot_enabled = not getattr(user, "userbot_enabled", False)
+    await session.commit()
+    status = "включён" if user.userbot_enabled else "выключен"
+    await callback.message.answer(f"👤 Юзербот <b>{status}</b>.", parse_mode="HTML")
+
+
+@router.callback_query(F.data == "userbot:disconnect")
+async def cb_userbot_disconnect(callback: CallbackQuery, session: AsyncSession, user: User):
+    assert isinstance(callback.message, Message)
+    await callback.answer()
+    user.userbot_session = None
+    user.userbot_phone = None
+    user.userbot_enabled = False
+    await session.commit()
+    await callback.message.answer("🗑 Юзербот отключён и сессия удалена.")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
