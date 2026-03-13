@@ -232,6 +232,8 @@ class Project(Base):
     channel_watermarks  : Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON: {"@ch": "watermark"}
     photo_crop_bottom   : Mapped[int]           = mapped_column(Integer, default=0)   # % обрезки снизу (0-30)
     post_schedule       : Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON: ["09:00","14:00","19:00"]
+    schedule_utc_offset : Mapped[int]           = mapped_column(Integer, default=3)   # UTC offset (default +3 Moscow)
+    min_post_interval   : Mapped[int]           = mapped_column(Integer, default=30)  # мин. интервал между постами (минуты)
     keyword_blacklist   : Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON: ["слово1","слово2"]
     created_at          : Mapped[datetime]      = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at          : Mapped[datetime]      = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

@@ -121,6 +121,12 @@ async def cmd_start(message: Message, user: User, session: AsyncSession):
 
     if has_access(user):
         limits = PLAN_LIMITS[user.subscription_plan]
+
+        # Получаем проект чтобы проверить onboarding
+        proj_result = await session.execute(select(Project).where(Project.user_id == user.id))
+        project = proj_result.scalar_one_or_none()
+        is_new = project and not project.telegram_channel_id
+
         if user.is_trial:
             days = subscription_service.days_left(user)
             days_str = t("trial_days", lang, days=days) if days is not None else "—"
@@ -134,6 +140,28 @@ async def cmd_start(message: Message, user: User, session: AsyncSession):
                 t("welcome_paid", lang, plan=limits["name"], exp=exp),
                 reply_markup=kb_paid_user(lang),
             )
+
+        # Показываем onboarding только новым пользователям без канала
+        if is_new:
+            if lang == "ru":
+                onboarding = (
+                    "👋 <b>С чего начать?</b>\n\n"
+                    "1️⃣ <b>Добавь канал</b> — нажми <b>📢 Мои каналы</b> → добавь свой Telegram канал\n\n"
+                    "2️⃣ <b>Добавь источник</b> — нажми <b>➕ Добавить источник</b> → вставь ссылку на RSS или Telegram канал\n\n"
+                    "3️⃣ <b>Настрой AI</b> — в настройках источника выбери стиль переработки постов\n\n"
+                    "4️⃣ <b>Модерируй</b> — в <b>📝 Очередь постов</b> одобряй или отклоняй посты перед публикацией\n\n"
+                    "❓ Есть вопросы — <b>ℹ️ Помощь</b>"
+                )
+            else:
+                onboarding = (
+                    "👋 <b>How to get started?</b>\n\n"
+                    "1️⃣ <b>Add a channel</b> — tap <b>📢 My Channels</b> → add your Telegram channel\n\n"
+                    "2️⃣ <b>Add a source</b> — tap <b>➕ Add Source</b> → paste an RSS or Telegram channel link\n\n"
+                    "3️⃣ <b>Configure AI</b> — in source settings choose the rewriting style\n\n"
+                    "4️⃣ <b>Moderate</b> — in <b>📝 Post Queue</b> approve or reject posts before publishing\n\n"
+                    "❓ Questions? — <b>ℹ️ Help</b>"
+                )
+            await message.answer(onboarding)
     else:
         balance = await wallet_service.get_balance(session, user)
         name = _html.escape(user.full_name or ("друг" if lang == "ru" else "friend"))

@@ -25,14 +25,15 @@ import json
 from datetime import datetime, timezone
 
 
-def _next_slot(schedule_json: str) -> str | None:
-    """Returns the next scheduled time slot (HH:MM) after the current UTC time."""
+def _next_slot(schedule_json: str, utc_offset: int = 3) -> str | None:
+    """Returns the next scheduled time slot (HH:MM) after local time (UTC+offset)."""
     try:
+        from datetime import timedelta
         slots = json.loads(schedule_json)
         if not slots:
             return None
-        now = datetime.now(timezone.utc)
-        now_minutes = now.hour * 60 + now.minute
+        local_now = datetime.now(timezone.utc) + timedelta(hours=utc_offset)
+        now_minutes = local_now.hour * 60 + local_now.minute
         parsed = sorted(slots, key=lambda s: int(s.split(":")[0]) * 60 + int(s.split(":")[1]))
         for slot in parsed:
             h, m = map(int, slot.split(":"))
@@ -169,6 +170,8 @@ class EditFooterState(StatesGroup):
 class SettingsState(StatesGroup):
     waiting_schedule = State()
     waiting_blacklist = State()
+    waiting_interval = State()
+    waiting_timezone = State()
 
 
 class AddChannelState(StatesGroup):
@@ -1369,7 +1372,7 @@ async def cb_approve(callback: CallbackQuery, session: AsyncSession, user: User,
 
     # If project has a schedule — ask the user when to publish
     if project.post_schedule:
-        next_slot = _next_slot(project.post_schedule) or "—"
+        next_slot = _next_slot(project.post_schedule, getattr(project, "schedule_utc_offset", 3)) or "—"
         lang = get_lang(user)
         await callback.answer()
         await callback.message.answer(
@@ -1454,7 +1457,7 @@ async def cb_approve_scheduled(callback: CallbackQuery, session: AsyncSession, u
     await session.commit()
 
     lang = get_lang(user)
-    next_slot = _next_slot(project.post_schedule) if project.post_schedule else None
+    next_slot = _next_slot(project.post_schedule, getattr(project, "schedule_utc_offset", 3)) if project.post_schedule else None
     slot_str = next_slot or "—"
     await _safe_edit(callback.message, t("approve_queued", lang, slot=slot_str))
     await callback.answer(t("approve_queued_answer", lang))
@@ -2415,11 +2418,15 @@ def _settings_kb(lang: str = "ru") -> InlineKeyboardMarkup:
     if lang == "ru":
         return InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="⏰ Расписание публикаций", callback_data="settings:schedule")],
-            [InlineKeyboardButton(text="🚫 Черный список слов",   callback_data="settings:blacklist")],
+            [InlineKeyboardButton(text="🕐 Интервал между постами", callback_data="settings:interval")],
+            [InlineKeyboardButton(text="🌍 Часовой пояс",          callback_data="settings:timezone")],
+            [InlineKeyboardButton(text="🚫 Черный список слов",    callback_data="settings:blacklist")],
         ])
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⏰ Publication schedule", callback_data="settings:schedule")],
-        [InlineKeyboardButton(text="🚫 Keyword blacklist",    callback_data="settings:blacklist")],
+        [InlineKeyboardButton(text="⏰ Publication schedule",  callback_data="settings:schedule")],
+        [InlineKeyboardButton(text="🕐 Interval between posts", callback_data="settings:interval")],
+        [InlineKeyboardButton(text="🌍 Timezone",              callback_data="settings:timezone")],
+        [InlineKeyboardButton(text="🚫 Keyword blacklist",     callback_data="settings:blacklist")],
     ])
 
 
@@ -2440,7 +2447,9 @@ async def show_settings(message: Message, session: AsyncSession, user: User, pro
     if project.post_schedule:
         try:
             slots = json.loads(project.post_schedule)
-            schedule_text = ", ".join(slots) + " UTC" if slots else schedule_text
+            utc_offset = getattr(project, "schedule_utc_offset", 3)
+            tz_str = f"UTC+{utc_offset}" if utc_offset >= 0 else f"UTC{utc_offset}"
+            schedule_text = ", ".join(slots) + f" ({tz_str})" if slots else schedule_text
         except Exception:
             pass
     if project.keyword_blacklist:
@@ -2453,24 +2462,34 @@ async def show_settings(message: Message, session: AsyncSession, user: User, pro
         except Exception:
             pass
 
+    min_interval = getattr(project, "min_post_interval", 30)
+    utc_offset = getattr(project, "schedule_utc_offset", 3)
+    tz_display = f"UTC+{utc_offset}" if utc_offset >= 0 else f"UTC{utc_offset}"
+
     if lang == "ru":
         await message.answer(
             "⚙️ <b>Настройки проекта</b>\n\n"
             "━━━━━━━━━━━━━━━\n"
             "⏰ <b>РАСПИСАНИЕ ПУБЛИКАЦИЙ</b>\n"
             "━━━━━━━━━━━━━━━\n"
-            f"Сейчас: <b>{schedule_text}</b>\n\n"
-            "Задай точное время когда бот публикует одобренные посты.\n"
-            "Пример: <code>09:00, 14:00, 19:00</code> (время UTC)\n"
+            f"Сейчас: <b>{schedule_text}</b>\n"
             "Без расписания — посты публикуются сразу после одобрения.\n\n"
+            "━━━━━━━━━━━━━━━\n"
+            "🕐 <b>ИНТЕРВАЛ МЕЖДУ ПОСТАМИ</b>\n"
+            "━━━━━━━━━━━━━━━\n"
+            f"Сейчас: <b>{min_interval} мин.</b>\n"
+            "Минимальное время между двумя публикациями в канал.\n\n"
+            "━━━━━━━━━━━━━━━\n"
+            "🌍 <b>ЧАСОВОЙ ПОЯС</b>\n"
+            "━━━━━━━━━━━━━━━\n"
+            f"Сейчас: <b>{tz_display}</b>\n"
+            "Расписание задаётся в этом часовом поясе.\n\n"
             "━━━━━━━━━━━━━━━\n"
             "🚫 <b>ЧЕРНЫЙ СПИСОК СЛОВ</b>\n"
             "━━━━━━━━━━━━━━━\n"
-            f"Сейчас: <b>{blacklist_text}</b>\n\n"
-            "Посты из источников, содержащие эти слова, автоматически\n"
-            "пропускаются ещё до AI-обработки.\n"
-            "Пример: <code>казино, ставки, реклама</code>\n\n"
-            "Нажми кнопку ниже для изменения:",
+            f"Сейчас: <b>{blacklist_text}</b>\n"
+            "Посты с этими словами пропускаются до AI-обработки.\n\n"
+            "Нажми кнопку для изменения:",
             reply_markup=_settings_kb(lang),
         )
     else:
@@ -2479,18 +2498,24 @@ async def show_settings(message: Message, session: AsyncSession, user: User, pro
             "━━━━━━━━━━━━━━━\n"
             "⏰ <b>PUBLICATION SCHEDULE</b>\n"
             "━━━━━━━━━━━━━━━\n"
-            f"Current: <b>{schedule_text}</b>\n\n"
-            "Set exact times when the bot publishes approved posts.\n"
-            "Example: <code>09:00, 14:00, 19:00</code> (UTC)\n"
+            f"Current: <b>{schedule_text}</b>\n"
             "Without schedule — posts are published immediately after approval.\n\n"
+            "━━━━━━━━━━━━━━━\n"
+            "🕐 <b>INTERVAL BETWEEN POSTS</b>\n"
+            "━━━━━━━━━━━━━━━\n"
+            f"Current: <b>{min_interval} min.</b>\n"
+            "Minimum time between two publications in the channel.\n\n"
+            "━━━━━━━━━━━━━━━\n"
+            "🌍 <b>TIMEZONE</b>\n"
+            "━━━━━━━━━━━━━━━\n"
+            f"Current: <b>{tz_display}</b>\n"
+            "Schedule times are set in this timezone.\n\n"
             "━━━━━━━━━━━━━━━\n"
             "🚫 <b>KEYWORD BLACKLIST</b>\n"
             "━━━━━━━━━━━━━━━\n"
-            f"Current: <b>{blacklist_text}</b>\n\n"
-            "Posts containing these words are automatically skipped\n"
-            "before AI processing.\n"
-            "Example: <code>casino, betting, advertisement</code>\n\n"
-            "Press the button below to change:",
+            f"Current: <b>{blacklist_text}</b>\n"
+            "Posts with these words are skipped before AI processing.\n\n"
+            "Press a button to change:",
             reply_markup=_settings_kb(lang),
         )
 
@@ -2608,6 +2633,81 @@ async def process_blacklist(message: Message, state: FSMContext, session: AsyncS
         f"✅ <b>Черный список сохранён:</b> {len(words)} слов(а)\n"
         f"<code>{', '.join(words[:20])}{'...' if len(words) > 20 else ''}</code>"
     )
+
+
+@router.callback_query(F.data == "settings:interval")
+async def cb_settings_interval(callback: CallbackQuery, state: FSMContext, project: Project):
+    assert isinstance(callback.message, Message)
+    current = getattr(project, "min_post_interval", 30)
+    await state.set_state(SettingsState.waiting_interval)
+    await callback.answer()
+    await callback.message.answer(
+        f"🕐 <b>Интервал между постами</b>\n\n"
+        f"Сейчас: <b>{current} мин.</b>\n\n"
+        f"Введи минимальное время (в минутах) между двумя публикациями в канал.\n"
+        f"Например: <code>30</code> — не чаще раза в полчаса\n"
+        f"<code>0</code> — без ограничений\n\n"
+        f"/cancel для отмены."
+    )
+
+
+@router.message(SettingsState.waiting_interval, F.text)
+async def process_interval(message: Message, state: FSMContext, session: AsyncSession, project: Project):
+    text = (message.text or "").strip()
+    if text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+    if not text.isdigit() or int(text) > 1440:
+        await message.answer("⚠️ Введи число от 0 до 1440 (минуты).")
+        return
+    project.min_post_interval = int(text)
+    await session.commit()
+    await state.clear()
+    if int(text) == 0:
+        await message.answer("✅ Ограничение интервала отключено.")
+    else:
+        await message.answer(f"✅ Интервал сохранён: <b>{text} мин.</b>")
+
+
+@router.callback_query(F.data == "settings:timezone")
+async def cb_settings_timezone(callback: CallbackQuery, state: FSMContext, project: Project):
+    assert isinstance(callback.message, Message)
+    current = getattr(project, "schedule_utc_offset", 3)
+    tz_str = f"UTC+{current}" if current >= 0 else f"UTC{current}"
+    await state.set_state(SettingsState.waiting_timezone)
+    await callback.answer()
+    await callback.message.answer(
+        f"🌍 <b>Часовой пояс</b>\n\n"
+        f"Сейчас: <b>{tz_str}</b>\n\n"
+        f"Введи смещение от UTC:\n"
+        f"<code>3</code> — Москва (UTC+3)\n"
+        f"<code>2</code> — Киев (UTC+2)\n"
+        f"<code>5</code> — Екатеринбург (UTC+5)\n"
+        f"<code>0</code> — UTC\n\n"
+        f"/cancel для отмены."
+    )
+
+
+@router.message(SettingsState.waiting_timezone, F.text)
+async def process_timezone(message: Message, state: FSMContext, session: AsyncSession, project: Project):
+    text = (message.text or "").strip().lstrip("+")
+    if text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+    try:
+        offset = int(text)
+        if offset < -12 or offset > 14:
+            raise ValueError
+    except ValueError:
+        await message.answer("⚠️ Введи число от -12 до 14.")
+        return
+    project.schedule_utc_offset = offset
+    await session.commit()
+    await state.clear()
+    tz_str = f"UTC+{offset}" if offset >= 0 else f"UTC{offset}"
+    await message.answer(f"✅ Часовой пояс сохранён: <b>{tz_str}</b>")
 
 
 # ──────────────────────────────────────────────────────────────────────────────

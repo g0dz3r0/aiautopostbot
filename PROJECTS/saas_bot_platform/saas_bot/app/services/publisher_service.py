@@ -45,22 +45,23 @@ def sanitize_html(text: str) -> str:
     return ''.join(parts)
 
 
-def _should_publish_now(schedule_json: Optional[str]) -> bool:
-    """Возвращает True если сейчас подходящее время для публикации по расписанию."""
+def _should_publish_now(schedule_json: Optional[str], utc_offset: int = 3) -> bool:
+    """Возвращает True если сейчас подходящее время для публикации по расписанию.
+    utc_offset — смещение от UTC (по умолчанию +3 = Москва).
+    """
     if not schedule_json:
         return True  # нет расписания — публикуем всегда
     try:
         slots = json.loads(schedule_json)
         if not slots:
             return True
-        now = datetime.now(timezone.utc)
-        now_minutes = now.hour * 60 + now.minute
+        from datetime import timedelta
+        local_now = datetime.now(timezone.utc) + timedelta(hours=utc_offset)
+        now_minutes = local_now.hour * 60 + local_now.minute
         for slot in slots:
             h, m = map(int, slot.split(":"))
             slot_minutes = h * 60 + m
-            # Используем modulo чтобы корректно обрабатывать переход через полночь
-            # Окно 12 минут — чуть больше интервала планировщика (10 мин),
-            # чтобы компенсировать время выполнения парсера перед публикацией
+            # Окно 12 минут — чуть больше интервала планировщика (10 мин)
             diff = (now_minutes - slot_minutes) % (24 * 60)
             if diff < 12:
                 return True
@@ -291,7 +292,9 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
 
 
 async def publish_pending(bot: Bot, session_factory: async_sessionmaker) -> int:
-    """Публикует все одобренные посты, с учётом расписания проекта."""
+    """Публикует все одобренные посты, с учётом расписания и интервала проекта."""
+    from datetime import timedelta
+
     async with session_factory() as session:
         result = await session.execute(
             select(PostDraft).where(PostDraft.status == PostStatus.APPROVED)
@@ -307,14 +310,40 @@ async def publish_pending(bot: Bot, session_factory: async_sessionmaker) -> int:
             fresh = result.scalar_one_or_none()
             if not fresh or fresh.status != PostStatus.APPROVED:
                 continue
-            # Проверяем расписание проекта
+
             proj_result = await session.execute(
                 select(Project).where(Project.id == fresh.project_id)
             )
             project = proj_result.scalar_one_or_none()
-            if project and not _should_publish_now(project.post_schedule):
+            if not project:
+                continue
+
+            # Проверяем расписание
+            utc_offset = getattr(project, "schedule_utc_offset", 3)
+            if not _should_publish_now(project.post_schedule, utc_offset):
                 logger.debug(f"Draft {fresh.id}: skipped — not in schedule window")
                 continue
+
+            # Проверяем минимальный интервал между постами
+            min_interval = getattr(project, "min_post_interval", 30)
+            if min_interval > 0:
+                last_result = await session.execute(
+                    select(PostDraft.published_at)
+                    .where(
+                        PostDraft.project_id == project.id,
+                        PostDraft.status == PostStatus.PUBLISHED,
+                        PostDraft.published_at.isnot(None),
+                    )
+                    .order_by(PostDraft.published_at.desc())
+                    .limit(1)
+                )
+                last_published_at = last_result.scalar_one_or_none()
+                if last_published_at:
+                    since = datetime.now(timezone.utc) - last_published_at
+                    if since < timedelta(minutes=min_interval):
+                        logger.debug(f"Draft {fresh.id}: skipped — interval {min_interval}m not passed ({int(since.total_seconds()//60)}m ago)")
+                        continue
+
             ok = await publish_post(bot, session, fresh)
             if ok:
                 published += 1
