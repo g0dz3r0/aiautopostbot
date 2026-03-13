@@ -121,12 +121,13 @@ TEXTS: dict[str, dict[str, str]] = {
             "⚡️ <b>ЧТО УМЕЕТ БОТ</b>\n"
             "━━━━━━━━━━━━━━━\n"
             "📡 Парсит посты из Telegram каналов и RSS\n"
-            "🤖 Переписывает их через AI в нужном стиле\n"
+            "🤖 Переписывает через AI в нужном стиле\n"
             "✂️ Убирает рекламу и спам автоматически\n"
             "📢 Публикует в твои каналы по одобрению\n"
             "🖼 Добавляет водяные знаки на фото\n"
             "🎬 Поддерживает фото, GIF и видео\n"
-            "⏰ Публикует по расписанию (своё время)\n"
+            "⏰ Публикует по расписанию (свой часовой пояс)\n"
+            "🕐 Контролирует интервал между постами\n"
             "🚫 Фильтрует по черному списку слов\n"
             "🔗 Реферальная программа +7 дней\n"
             "📊 Ведёт статистику публикаций\n\n"
@@ -141,7 +142,8 @@ TEXTS: dict[str, dict[str, str]] = {
             "📢 Publishes to your channels after approval\n"
             "🖼 Adds watermarks to photos\n"
             "🎬 Supports photos, GIFs and videos\n"
-            "⏰ Publishes on schedule (custom times)\n"
+            "⏰ Publishes on schedule (your timezone)\n"
+            "🕐 Controls interval between posts\n"
             "🚫 Filters by keyword blacklist\n"
             "🔗 Referral program +7 days\n"
             "📊 Tracks publication statistics\n\n"
@@ -166,7 +168,7 @@ TEXTS: dict[str, dict[str, str]] = {
             "📢 <b>Каналы / источники / очередь</b>\n"
             "  • Полный доступ без ограничений\n\n"
             "⚙️ <b>Настройки</b>\n"
-            "  • Расписание публикаций по времени UTC\n"
+            "  • Расписание, интервал, часовой пояс\n"
             "  • Черный список слов-фильтров\n\n"
             "🔗 <b>Рефералка</b>\n"
             "  • Пользователи приглашают друзей за +7 дней\n\n"
@@ -187,7 +189,7 @@ TEXTS: dict[str, dict[str, str]] = {
             "📢 <b>Channels / sources / queue</b>\n"
             "  • Full access without limits\n\n"
             "⚙️ <b>Settings</b>\n"
-            "  • Publication schedule (UTC time)\n"
+            "  • Schedule, interval, timezone\n"
             "  • Keyword blacklist filters\n\n"
             "🔗 <b>Referral</b>\n"
             "  • Users invite friends for +7 days\n\n"
@@ -244,8 +246,10 @@ TEXTS: dict[str, dict[str, str]] = {
             "━━━━━━━━━━━━━━━\n"
             "⚙️ <b>НАСТРОЙКИ</b>\n"
             "━━━━━━━━━━━━━━━\n"
-            "• <b>Расписание</b> — задай точное время публикаций (UTC)\n"
+            "• <b>Расписание</b> — точное время публикаций\n"
             "  Пример: 09:00, 14:00, 19:00\n"
+            "• <b>Интервал</b> — мин. пауза между постами (по умолч. 30 мин.)\n"
+            "• <b>Часовой пояс</b> — твой UTC (по умолч. UTC+3 Москва)\n"
             "• <b>Черный список</b> — слова-фильтры для пропуска постов\n\n"
             "━━━━━━━━━━━━━━━\n"
             "🔗 <b>РЕФЕРАЛКА</b>\n"
@@ -306,8 +310,10 @@ TEXTS: dict[str, dict[str, str]] = {
             "━━━━━━━━━━━━━━━\n"
             "⚙️ <b>SETTINGS</b>\n"
             "━━━━━━━━━━━━━━━\n"
-            "• <b>Schedule</b> — set exact publication times (UTC)\n"
+            "• <b>Schedule</b> — set exact publication times\n"
             "  Example: 09:00, 14:00, 19:00\n"
+            "• <b>Interval</b> — min. pause between posts (default 30 min)\n"
+            "• <b>Timezone</b> — your UTC offset (default UTC+3 Moscow)\n"
             "• <b>Blacklist</b> — keyword filters to skip posts\n\n"
             "━━━━━━━━━━━━━━━\n"
             "🔗 <b>REFERRAL</b>\n"
@@ -387,8 +393,8 @@ TEXTS: dict[str, dict[str, str]] = {
         "en": "🚀 Right now",
     },
     "approve_btn_scheduled": {
-        "ru": "⏰ По расписанию (след: {slot} UTC)",
-        "en": "⏰ On schedule (next: {slot} UTC)",
+        "ru": "⏰ По расписанию (след: {slot})",
+        "en": "⏰ On schedule (next: {slot})",
     },
     "approve_published_now": {
         "ru": "✅ Опубликовано в <code>{channel}</code>!",
@@ -405,8 +411,8 @@ TEXTS: dict[str, dict[str, str]] = {
         ),
     },
     "approve_queued": {
-        "ru": "✅ Пост одобрен и будет опубликован по расписанию в <b>{slot} UTC</b>.",
-        "en": "✅ Post approved and will be published on schedule at <b>{slot} UTC</b>.",
+        "ru": "✅ Пост одобрен и будет опубликован по расписанию в <b>{slot}</b>.",
+        "en": "✅ Post approved and will be published on schedule at <b>{slot}</b>.",
     },
     "post_not_found": {
         "ru": "Пост не найден",
