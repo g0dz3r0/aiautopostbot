@@ -96,8 +96,8 @@ def _apply_watermark_to_frame(
     text_w = bbox[2] - bbox[0]
     text_h = bbox[3] - bbox[1]
 
-    pad_x = int(font_size * 1.1)
-    pad_y = int(font_size * 0.55)
+    pad_x = int(font_size * 0.8)
+    pad_y = int(font_size * 0.4)
     pill_w = text_w + pad_x * 2
     pill_h = text_h + pad_y * 2
 
@@ -111,8 +111,8 @@ def _apply_watermark_to_frame(
         drw.ellipse((x1 - 2 * r, y0, x1, y1), fill=fill)
         drw.rectangle((x0 + r, y0, x1 - r, y1), fill=fill)
 
-    _draw_pill(draw, int(pill_x), int(pill_y), int(pill_x + pill_w), int(pill_y + pill_h), int(radius), (0, 0, 0, 160))
-    draw.text((pill_x + (pill_w - text_w) // 2 + 1, pill_y + (pill_h - text_h) // 2 + 1), text, font=font, fill=(0, 0, 0, 120))
+    _draw_pill(draw, int(pill_x), int(pill_y), int(pill_x + pill_w), int(pill_y + pill_h), int(radius), (0, 0, 0, 120))
+    draw.text((pill_x + (pill_w - text_w) // 2 + 1, pill_y + (pill_h - text_h) // 2 + 1), text, font=font, fill=(0, 0, 0, 100))
     draw.text((pill_x + (pill_w - text_w) // 2, pill_y + (pill_h - text_h) // 2), text, font=font, fill=(255, 255, 255, 235))
 
     return Image.alpha_composite(frame, overlay)
@@ -138,7 +138,7 @@ def process_gif(
             return image_bytes
 
         w, h = gif.size
-        font_size = max(20, int(h * 0.06))
+        font_size = max(16, int(h * 0.045))
         font = None
         font_paths = [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -234,8 +234,8 @@ def process_image(
             overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
             draw = ImageDraw.Draw(overlay)
 
-            # Размер шрифта — ~6% высоты
-            font_size = max(20, int(h * 0.06))
+            # Размер шрифта — ~4.5% высоты
+            font_size = max(16, int(h * 0.045))
             font = None
             font_paths = [
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -260,8 +260,8 @@ def process_image(
             text_h = bbox[3] - bbox[1]
 
             # Отступы внутри pill
-            pad_x = int(font_size * 1.1)
-            pad_y = int(font_size * 0.55)
+            pad_x = int(font_size * 0.8)
+            pad_y = int(font_size * 0.4)
             pill_w = text_w + pad_x * 2
             pill_h = text_h + pad_y * 2
 
@@ -279,14 +279,14 @@ def process_image(
                 drw.ellipse((x1 - 2 * r, y0, x1, y1), fill=fill)
                 drw.rectangle((x0 + r, y0, x1 - r, y1), fill=fill)
 
-            _draw_pill(draw, int(pill_x), int(pill_y), int(pill_x + pill_w), int(pill_y + pill_h), int(radius), (0, 0, 0, 160))
+            _draw_pill(draw, int(pill_x), int(pill_y), int(pill_x + pill_w), int(pill_y + pill_h), int(radius), (0, 0, 0, 120))
 
             # Текст по центру pill
             text_x = pill_x + (pill_w - text_w) // 2
             text_y = pill_y + (pill_h - text_h) // 2
 
             # Лёгкая тень
-            draw.text((text_x + 1, text_y + 1), text, font=font, fill=(0, 0, 0, 120))
+            draw.text((text_x + 1, text_y + 1), text, font=font, fill=(0, 0, 0, 100))
             # Белый текст
             draw.text((text_x, text_y), text, font=font, fill=(255, 255, 255, 235))
 

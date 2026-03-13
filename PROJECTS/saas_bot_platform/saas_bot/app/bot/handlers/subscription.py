@@ -5,6 +5,8 @@ Subscription handler — покупка подписки напрямую чер
 from decimal import Decimal
 
 from aiogram import F, Router
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 )
@@ -14,6 +16,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import CryptoBotInvoice, TronInvoice, SubscriptionPlan, User, UserRole
 from app.services.payment.cryptobot import cryptobot_service
 from app.services.subscription_service import PLAN_LIMITS, subscription_service
+from app.i18n import get_lang, t
+
+
+class GroqKeyStates(StatesGroup):
+    waiting_key = State()
 
 
 async def _notify_admins_payment(bot, user: User, plan_name: str, amount: str, method: str):
@@ -42,47 +49,72 @@ router = Router()
 PLAN_ASSETS = ["USDT"]
 
 
-def kb_plans(current_plan: SubscriptionPlan) -> InlineKeyboardMarkup:
+def kb_plans(current_plan: SubscriptionPlan, lang: str = "ru") -> InlineKeyboardMarkup:
     rows = []
     for plan, limits in PLAN_LIMITS.items():
         if plan == SubscriptionPlan.FREE:
             continue
-        price = limits["price_monthly"]
-        name = limits["name"]
         mark = " ✅" if plan == current_plan else ""
-        rows.append([InlineKeyboardButton(
-            text=f"{name} — ${price}/мес{mark}",
-            callback_data=f"sub_buy:{plan.value}",
-        )])
-    rows.append([InlineKeyboardButton(text="◀️ Назад", callback_data="sub_back")])
+        if plan == SubscriptionPlan.LIFETIME:
+            price = limits["price_lifetime"]
+            rows.append([InlineKeyboardButton(
+                text=t("sub_plan_lifetime_price", lang, name=limits['name'], price=price) + mark,
+                callback_data=f"sub_buy:{plan.value}",
+            )])
+        else:
+            price = limits["price_monthly"]
+            rows.append([InlineKeyboardButton(
+                text=t("sub_plan_monthly_price", lang, name=limits['name'], price=price) + mark,
+                callback_data=f"sub_buy:{plan.value}",
+            )])
+    rows.append([InlineKeyboardButton(text=t("btn_back", lang), callback_data="sub_back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def kb_assets(plan_value: str) -> InlineKeyboardMarkup:
+def kb_assets(plan_value: str, lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💵 Оплатить USDT (TRC20)", callback_data=f"sub_asset:{plan_value}:USDT")],
-        [InlineKeyboardButton(text="◀️ Назад", callback_data="sub_back")],
+        [InlineKeyboardButton(text=t("btn_pay_usdt", lang) + " (TRC20)", callback_data=f"sub_asset:{plan_value}:USDT")],
+        [InlineKeyboardButton(text=t("btn_back", lang), callback_data="sub_back")],
     ])
 
 
 def profile_text(user: User) -> str:
+    lang = get_lang(user)
     limits = PLAN_LIMITS[user.subscription_plan]
-    exp = user.subscription_expires_at.strftime("%d.%m.%Y") if user.subscription_expires_at else "—"
+    if user.subscription_plan == SubscriptionPlan.LIFETIME:
+        exp = t("profile_lifetime_exp", lang)
+    elif user.subscription_expires_at:
+        exp = user.subscription_expires_at.strftime("%d.%m.%Y")
+    else:
+        exp = "—"
+    max_p = limits['max_posts_per_month']
+    max_ch = limits['max_channels']
+    max_src = limits['max_sources']
+    posts_str = "∞" if max_p >= 9999 else str(max_p)
+    ch_str = "∞" if max_ch >= 9999 else str(max_ch)
+    src_str = "∞" if max_src >= 9999 else str(max_src)
+    groq_status = "✅ подключён" if getattr(user, "groq_api_key", None) else "❌ не задан"
     return (
-        f"👤 <b>Профиль</b>\n\n"
+        f"{t('profile_title', lang)}\n\n"
         f"🆔 Telegram ID: <code>{user.telegram_id}</code>\n"
-        f"💳 План: <b>{limits['name']}</b>\n"
-        f"📅 Активен до: {exp}\n\n"
-        f"<b>Лимиты плана:</b>\n"
-        f"  📢 Каналов: {limits['max_channels']}\n"
-        f"  📡 Источников: {limits['max_sources']}\n"
-        f"  📝 Постов/мес: {limits['max_posts_per_month']}\n"
-        f"  Использовано: {user.posts_used_this_month}/{limits['max_posts_per_month']}"
+        f"{t('profile_plan', lang, plan=limits['name'])}\n"
+        f"{t('profile_active_until', lang, exp=exp)}\n\n"
+        f"{t('profile_limits', lang)}\n"
+        f"{t('profile_channels', lang, n=ch_str)}\n"
+        f"{t('profile_sources', lang, n=src_str)}\n"
+        f"{t('profile_posts_month', lang, n=posts_str)}\n"
+        f"{t('profile_used', lang, used=user.posts_used_this_month, total=posts_str)}\n\n"
+        f"🤖 <b>Groq API ключ:</b> {groq_status}"
     )
 
 
 def kb_profile(user: User) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(text="💳 Купить / сменить план", callback_data="sub_plans")]]
+    lang = get_lang(user)
+    groq_btn_text = "🔑 Удалить Groq ключ" if getattr(user, "groq_api_key", None) else "🔑 Добавить Groq ключ"
+    rows = [
+        [InlineKeyboardButton(text=t("btn_buy_plan", lang), callback_data="sub_plans")],
+        [InlineKeyboardButton(text=groq_btn_text, callback_data="profile_groq_key")],
+    ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -90,9 +122,73 @@ def kb_profile(user: User) -> InlineKeyboardMarkup:
 # ПРОФИЛЬ
 # ──────────────────────────────────────────────────────────────────────────────
 
-@router.message(F.text == "👤 Профиль")
+@router.message(F.text.in_({"👤 Профиль", "👤 Profile"}))
 async def show_profile(message: Message, user: User):
     await message.answer(profile_text(user), reply_markup=kb_profile(user))
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# GROQ API KEY
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.callback_query(F.data == "profile_groq_key")
+async def cb_groq_key(callback: CallbackQuery, session: AsyncSession, user: User, state: FSMContext):
+    assert isinstance(callback.message, Message)
+    if user.groq_api_key:
+        # Если ключ уже есть — удаляем
+        user.groq_api_key = None
+        await session.commit()
+        await callback.message.edit_text(profile_text(user), reply_markup=kb_profile(user))
+        await callback.answer("Groq API ключ удалён", show_alert=True)
+    else:
+        # Просим ввести ключ
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Отмена", callback_data="profile_groq_cancel")]
+        ])
+        await callback.message.edit_text(
+            "🔑 <b>Groq API ключ</b>\n\n"
+            "Введи свой Groq API ключ. Получить бесплатно: console.groq.com\n\n"
+            "Ключ выглядит так: <code>gsk_...</code>",
+            reply_markup=kb,
+        )
+        await state.set_state(GroqKeyStates.waiting_key)
+        await callback.answer()
+
+
+@router.callback_query(F.data == "profile_groq_cancel")
+async def cb_groq_cancel(callback: CallbackQuery, user: User, state: FSMContext):
+    assert isinstance(callback.message, Message)
+    await state.clear()
+    await callback.message.edit_text(profile_text(user), reply_markup=kb_profile(user))
+    await callback.answer()
+
+
+@router.message(GroqKeyStates.waiting_key)
+async def msg_groq_key(message: Message, session: AsyncSession, user: User, state: FSMContext):
+    from app.services.ai_service import validate_groq_key
+    key = (message.text or "").strip()
+
+    if not key.startswith("gsk_") or len(key) < 20:
+        await message.answer(
+            "Неверный формат. Ключ должен начинаться с <code>gsk_</code>\n\nПопробуй ещё раз или нажми Отмена."
+        )
+        return
+
+    await message.answer("⏳ Проверяю ключ...")
+    valid = await validate_groq_key(key)
+    if not valid:
+        await message.answer(
+            "Ключ недействителен или превышен лимит. Проверь ключ на console.groq.com и попробуй ещё раз."
+        )
+        return
+
+    user.groq_api_key = key
+    await session.commit()
+    await state.clear()
+    await message.answer(
+        "Groq API ключ сохранён. Теперь AI переписывает посты через твой ключ.",
+        reply_markup=kb_profile(user),
+    )
 
 
 @router.callback_query(F.data == "sub_back")
@@ -108,16 +204,11 @@ async def cb_sub_back(callback: CallbackQuery, user: User):
 
 @router.callback_query(F.data == "sub_plans")
 async def cb_sub_plans(callback: CallbackQuery, user: User):
+    lang = get_lang(user)
     assert isinstance(callback.message, Message)
     await callback.message.edit_text(
-        "💳 <b>Выбери план подписки:</b>\n\n"
-        "⭐️ <b>Базовый — $5/мес</b>\n"
-        "  1 канал, 5 источников, 100 постов\n\n"
-        "🚀 <b>Про — $15/мес</b>\n"
-        "  5 каналов, 20 источников, 500 постов\n\n"
-        "♾ <b>Безлимит — $40/мес</b>\n"
-        "  Всё без ограничений",
-        reply_markup=kb_plans(user.subscription_plan),
+        t("sub_plans_header", lang),
+        reply_markup=kb_plans(user.subscription_plan, lang),
     )
     await callback.answer()
 
@@ -133,11 +224,17 @@ async def cb_sub_buy(callback: CallbackQuery, session: AsyncSession, user: User)
         await callback.answer("❌ Неверный план", show_alert=True)
         return
 
+    lang = get_lang(user)
     limits = PLAN_LIMITS[plan]
-    price = limits["price_monthly"]
+    # Lifetime использует разовую цену, остальные — месячную
+    if plan == SubscriptionPlan.LIFETIME:
+        price = limits["price_lifetime"]
+        desc_suffix = t("sub_plan_lifetime_suffix", lang)
+    else:
+        price = limits["price_monthly"]
+        desc_suffix = t("sub_plan_monthly_suffix", lang)
 
-    # Сразу создаём инвойс USDT без промежуточного экрана выбора валюты
-    await callback.message.edit_text("⏳ Создаю инвойс...")
+    await callback.message.edit_text(t("sub_creating_invoice", lang))
     from app.services.payment.cryptobot import cryptobot_service
     try:
         invoice = await cryptobot_service.create_invoice(
@@ -145,27 +242,23 @@ async def cb_sub_buy(callback: CallbackQuery, session: AsyncSession, user: User)
             user=user,
             amount=price,
             asset="USDT",
-            description=f"Подписка {limits['name']} на 1 месяц",
+            description=f"Subscription {limits['name']} {desc_suffix}",
         )
         assert invoice is not None
         invoice.description = f"sub:{plan_value}"  # type: ignore[attr-defined]
         await session.commit()
 
         pay_kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💵 Оплатить USDT", url=invoice.pay_url)],
+            [InlineKeyboardButton(text=t("btn_pay_usdt", lang), url=invoice.pay_url)],
             [InlineKeyboardButton(
-                text="✅ Проверить оплату",
+                text=t("btn_check_payment", lang),
                 callback_data=f"sub_check:{invoice.invoice_id}:{plan_value}",
             )],
-            [InlineKeyboardButton(text="◀️ Назад", callback_data="sub_plans")],
+            [InlineKeyboardButton(text=t("btn_back", lang), callback_data="sub_plans")],
         ])
 
         await callback.message.edit_text(
-            f"📄 <b>Инвойс создан</b>\n\n"
-            f"📦 План: <b>{limits['name']}</b>\n"
-            f"💵 Сумма: <b>${price} USDT</b>\n"
-            f"⏱ Действует 1 час\n\n"
-            f"После оплаты нажми <b>«Проверить оплату»</b>:",
+            t("sub_invoice_created", lang, plan=limits['name'], price=price),
             reply_markup=pay_kb,
         )
     except Exception as e:
@@ -279,27 +372,61 @@ async def cb_sub_check(callback: CallbackQuery, session: AsyncSession, user: Use
         # Активируем подписку
         plan = SubscriptionPlan(plan_value)
         invoice.status = "paid"
-        subscription_service.activate_plan(user, plan, months=1)
+        was_free = user.subscription_plan == SubscriptionPlan.FREE
+
+        if plan == SubscriptionPlan.LIFETIME:
+            subscription_service.activate_lifetime(user)
+        else:
+            subscription_service.activate_plan(user, plan, months=1)
+
+        # Реферальная награда: если пользователь впервые платит и был приглашён
+        if was_free and user.referred_by_id and not user.referral_rewarded:
+            referrer_result = await session.execute(
+                select(User).where(User.id == user.referred_by_id)
+            )
+            referrer = referrer_result.scalar_one_or_none()
+            if referrer and referrer.subscription_plan != SubscriptionPlan.FREE:
+                from datetime import timedelta
+                if referrer.subscription_expires_at:
+                    referrer.subscription_expires_at += timedelta(days=7)
+                else:
+                    from datetime import datetime, timezone
+                    referrer.subscription_expires_at = datetime.now(timezone.utc) + timedelta(days=7)
+                user.referral_rewarded = True
+                try:
+                    await callback.bot.send_message(
+                        referrer.telegram_id,
+                        f"🎁 <b>+7 дней к подписке!</b>\n\n"
+                        f"Твой реферал активировал подписку. Тебе начислено 7 дней бонуса!",
+                    )
+                except Exception:
+                    pass
+
         await session.commit()
 
         # Уведомляем админов
         limits = PLAN_LIMITS[plan]
+        price_str = f"${limits['price_lifetime']}" if plan == SubscriptionPlan.LIFETIME else f"${limits['price_monthly']}/мес"
         await _notify_admins_payment(
             callback.bot, user,
             plan_name=limits["name"],
-            amount=f"${limits['price_monthly']} USDT",
+            amount=f"{price_str} USDT",
             method="CryptoBot",
         )
 
         limits = PLAN_LIMITS[plan]
+        max_p = limits['max_posts_per_month']
+        exp_str = "♾️ Навсегда" if plan == SubscriptionPlan.LIFETIME else (
+            user.subscription_expires_at.strftime('%d.%m.%Y') if user.subscription_expires_at else "—"
+        )
         await callback.message.edit_text(
             f"🎉 <b>Подписка активирована!</b>\n\n"
             f"📦 План: <b>{limits['name']}</b>\n"
-            f"📅 Активен до: {user.subscription_expires_at.strftime('%d.%m.%Y') if user.subscription_expires_at else '—'}\n\n"
+            f"📅 Активен до: {exp_str}\n\n"
             f"Теперь тебе доступно:\n"
-            f"  📢 Каналов: {limits['max_channels']}\n"
-            f"  📡 Источников: {limits['max_sources']}\n"
-            f"  📝 Постов/мес: {limits['max_posts_per_month']}",
+            f"  📢 Каналов: {'∞' if limits['max_channels'] >= 9999 else limits['max_channels']}\n"
+            f"  📡 Источников: {'∞' if limits['max_sources'] >= 9999 else limits['max_sources']}\n"
+            f"  📝 Постов/мес: {'∞' if max_p >= 9999 else max_p}",
         )
 
     except Exception as e:

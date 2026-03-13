@@ -26,13 +26,18 @@ PARSE_INTERVAL = 10 * 60  # 10 минут
 
 
 async def notify_expiring_subscriptions(bot: Bot):
-    """Уведомляет пользователей у кого подписка истекает через 1-3 дня."""
+    """Раз в день (в 9:00 UTC) шлёт напоминание пользователям у кого осталось <3 дней."""
     from datetime import datetime, timezone, timedelta
     from sqlalchemy import select
     from app.db.models import User, SubscriptionPlan
     from app.services.subscription_service import PLAN_LIMITS
 
     now = datetime.now(timezone.utc)
+
+    # Отправляем только один раз в сутки — между 9:00 и 10:00 UTC
+    if now.hour != 9:
+        return
+
     soon = now + timedelta(days=3)
 
     async with async_session_factory() as session:
@@ -49,14 +54,32 @@ async def notify_expiring_subscriptions(bot: Bot):
     for user in users:
         if not user.subscription_expires_at:
             continue
-        days_left = (user.subscription_expires_at.replace(tzinfo=timezone.utc) - now).days
+        expires = user.subscription_expires_at
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        days_left = (expires - now).days
+        hours_left = int((expires - now).total_seconds() // 3600)
+
+        plan_name = PLAN_LIMITS[user.subscription_plan]["name"]
+
+        if days_left == 0:
+            time_str = f"менее {hours_left} ч." if hours_left > 0 else "менее часа"
+            urgency = "🔴"
+        elif days_left == 1:
+            time_str = "1 день"
+            urgency = "🟠"
+        else:
+            time_str = f"{days_left} дня"
+            urgency = "🟡"
+
         try:
-            plan_name = PLAN_LIMITS[user.subscription_plan]["name"]
             await bot.send_message(
                 user.telegram_id,
-                f"⏰ <b>Подписка заканчивается!</b>\n\n"
-                f"Твой план <b>{plan_name}</b> истекает через <b>{days_left} дн.</b>\n"
-                f"Чтобы не потерять доступ — продли подписку в разделе 👤 Профиль.",
+                f"{urgency} <b>Подписка заканчивается через {time_str}!</b>\n\n"
+                f"Твой план <b>{plan_name}</b> истекает <b>{expires.strftime('%d.%m.%Y')}</b>.\n\n"
+                f"Продли подписку чтобы не потерять доступ к каналам и автопостингу.\n"
+                f"👤 Профиль → 💳 Мой план",
+                parse_mode="HTML",
             )
             log.info(f"Notified user {user.telegram_id} — {days_left}d left")
         except Exception as e:
@@ -131,7 +154,9 @@ async def main():
     asyncio.create_task(scheduler_loop(bot))
 
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        # Include my_chat_member so the middleware can detect and leave groups
+        allowed = list(set(dp.resolve_used_update_types()) | {"my_chat_member", "chat_member"})
+        await dp.start_polling(bot, allowed_updates=allowed)
     finally:
         await bot.session.close()
         log.info("Bot stopped.")

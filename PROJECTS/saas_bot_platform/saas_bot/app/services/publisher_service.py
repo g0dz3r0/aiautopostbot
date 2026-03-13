@@ -3,6 +3,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
+from typing import Optional
 
 import aiohttp
 from aiogram import Bot
@@ -18,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 # Valid Telegram HTML tags — only these are kept as real tags; everything else is escaped
 _VALID_TAG_RE = re.compile(
-    r'</?(?:b|i|u|s|code|pre|em|strong|strike|del|ins|a|br|tg-spoiler|tg-emoji)(?:\s[^>]*)?>',
+    r'</?(?:b|i|u|s|code|pre|em|strong|strike|del|ins|a|br|tg-spoiler|tg-emoji|blockquote)(?:\s[^>]*)?>',
     re.IGNORECASE,
 )
 
@@ -26,6 +27,9 @@ _VALID_TAG_RE = re.compile(
 def sanitize_html(text: str) -> str:
     """Escape bare &, < and > in text for Telegram HTML parse_mode,
     while preserving valid Telegram HTML tags (<b>, <i>, <a href=...>, etc.)."""
+    # Step 0: normalize smart/curly quotes to straight quotes (keyboards auto-correct these)
+    text = text.replace('\u201c', '"').replace('\u201d', '"')
+    text = text.replace('\u2018', "'").replace('\u2019', "'")
     # Step 1: escape bare & (not already a valid HTML entity)
     text = re.sub(r'&(?!(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)', '&amp;', text)
     # Step 2: escape < and > that are NOT part of valid Telegram HTML tags
@@ -39,6 +43,30 @@ def sanitize_html(text: str) -> str:
     tail = text[pos:]
     parts.append(tail.replace('<', '&lt;').replace('>', '&gt;'))
     return ''.join(parts)
+
+
+def _should_publish_now(schedule_json: Optional[str]) -> bool:
+    """Возвращает True если сейчас подходящее время для публикации по расписанию."""
+    if not schedule_json:
+        return True  # нет расписания — публикуем всегда
+    try:
+        slots = json.loads(schedule_json)
+        if not slots:
+            return True
+        now = datetime.now(timezone.utc)
+        now_minutes = now.hour * 60 + now.minute
+        for slot in slots:
+            h, m = map(int, slot.split(":"))
+            slot_minutes = h * 60 + m
+            # Используем modulo чтобы корректно обрабатывать переход через полночь
+            # Окно 12 минут — чуть больше интервала планировщика (10 мин),
+            # чтобы компенсировать время выполнения парсера перед публикацией
+            diff = (now_minutes - slot_minutes) % (24 * 60)
+            if diff < 12:
+                return True
+        return False
+    except Exception:
+        return True  # при ошибке парсинга — публикуем как обычно
 
 
 def _get_channels(project: Project) -> list[str]:
@@ -214,32 +242,33 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
             elif media_file_id:
                 media_input = media_file_id
 
+            sent_msg = None
             if media_input:
                 try:
                     if media_type == "video":
-                        await bot.send_video(
+                        sent_msg = await bot.send_video(
                             chat_id=channel, video=media_input,
                             caption=channel_text, parse_mode="HTML"
                         )
                     elif media_type == "animation":
-                        await bot.send_animation(
+                        sent_msg = await bot.send_animation(
                             chat_id=channel, animation=media_input,
                             caption=channel_text, parse_mode="HTML"
                         )
                     else:
-                        await bot.send_photo(
+                        sent_msg = await bot.send_photo(
                             chat_id=channel, photo=media_input,
                             caption=channel_text, parse_mode="HTML"
                         )
                 except Exception as media_err:
                     logger.error(f"Media send failed ({channel}): {media_err}, fallback to text")
-                    await bot.send_message(
+                    sent_msg = await bot.send_message(
                         chat_id=channel, text=channel_text,
                         parse_mode="HTML",
                         link_preview_options=LinkPreviewOptions(is_disabled=True),
                     )
             else:
-                await bot.send_message(
+                sent_msg = await bot.send_message(
                     chat_id=channel, text=channel_text,
                     parse_mode="HTML",
                     link_preview_options=LinkPreviewOptions(is_disabled=True),
@@ -247,6 +276,9 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
             logger.info(f"Published draft {draft.id} to {channel}")
             if not success:
                 draft.published_to_channel = channel  # сохраняем первый канал
+                if sent_msg:
+                    draft.published_message_id = sent_msg.message_id
+                    draft.published_at = datetime.now(timezone.utc)
             success = True
         except Exception as e:
             logger.error(f"Failed to publish to {channel}: {e}")
@@ -259,7 +291,7 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
 
 
 async def publish_pending(bot: Bot, session_factory: async_sessionmaker) -> int:
-    """Публикует все одобренные посты."""
+    """Публикует все одобренные посты, с учётом расписания проекта."""
     async with session_factory() as session:
         result = await session.execute(
             select(PostDraft).where(PostDraft.status == PostStatus.APPROVED)
@@ -274,6 +306,14 @@ async def publish_pending(bot: Bot, session_factory: async_sessionmaker) -> int:
             )
             fresh = result.scalar_one_or_none()
             if not fresh or fresh.status != PostStatus.APPROVED:
+                continue
+            # Проверяем расписание проекта
+            proj_result = await session.execute(
+                select(Project).where(Project.id == fresh.project_id)
+            )
+            project = proj_result.scalar_one_or_none()
+            if project and not _should_publish_now(project.post_schedule):
+                logger.debug(f"Draft {fresh.id}: skipped — not in schedule window")
                 continue
             ok = await publish_post(bot, session, fresh)
             if ok:

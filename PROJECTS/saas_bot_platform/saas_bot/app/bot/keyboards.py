@@ -10,6 +10,7 @@ from aiogram.types import (
 )
 
 from app.db.models import Product, UserRole
+from app.i18n import t
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -63,7 +64,7 @@ def kb_for_role(role: UserRole) -> ReplyKeyboardMarkup:
 # WALLET
 # ──────────────────────────────────────────────────────────────────────────────
 
-def kb_deposit_amounts() -> InlineKeyboardMarkup:
+def kb_deposit_amounts(lang: str = "ru") -> InlineKeyboardMarkup:
     amounts = [5, 10, 25, 50, 100]
     buttons = [
         InlineKeyboardButton(text=f"${a}", callback_data=f"deposit:{a}")
@@ -71,7 +72,8 @@ def kb_deposit_amounts() -> InlineKeyboardMarkup:
     ]
     # 3 в ряд
     rows = [buttons[i:i+3] for i in range(0, len(buttons), 3)]
-    rows.append([InlineKeyboardButton(text="✏️ Другая сумма", callback_data="deposit:custom")])
+    custom_label = "✏️ Другая сумма" if lang == "ru" else "✏️ Custom amount"
+    rows.append([InlineKeyboardButton(text=custom_label, callback_data="deposit:custom")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -83,10 +85,10 @@ def kb_asset_select(amount: Decimal) -> InlineKeyboardMarkup:
     ])
 
 
-def kb_wallet_main() -> InlineKeyboardMarkup:
+def kb_wallet_main(lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Пополнить", callback_data="wallet:deposit"),
-         InlineKeyboardButton(text="📋 История", callback_data="wallet:history")],
+        [InlineKeyboardButton(text="➕ " + ("Пополнить" if lang == "ru" else "Top up"), callback_data="wallet:deposit"),
+         InlineKeyboardButton(text="📋 " + ("История" if lang == "ru" else "History"), callback_data="wallet:history")],
     ])
 
 
@@ -146,52 +148,64 @@ def kb_product_manage(product_id: int) -> InlineKeyboardMarkup:
 # MODERATION (existing content bot)
 # ──────────────────────────────────────────────────────────────────────────────
 
-def kb_moderation(draft_id: int, has_media: bool = False, show_original: bool = False) -> InlineKeyboardMarkup:
+def kb_moderation(draft_id: int, has_media: bool = False, show_original: bool = False, lang: str = "ru") -> InlineKeyboardMarkup:
     if has_media:
         media_buttons = [
-            InlineKeyboardButton(text="🖼 Оригинал", callback_data=f"use_original_media:{draft_id}"),
-            InlineKeyboardButton(text="📷 Заменить", callback_data=f"add_photo:{draft_id}"),
-            InlineKeyboardButton(text="🗑 Без фото", callback_data=f"remove_media:{draft_id}"),
+            InlineKeyboardButton(text=t("btn_original_media", lang), callback_data=f"use_original_media:{draft_id}"),
+            InlineKeyboardButton(text=t("btn_replace_photo", lang), callback_data=f"add_photo:{draft_id}"),
+            InlineKeyboardButton(text=t("btn_remove_media", lang), callback_data=f"remove_media:{draft_id}"),
         ]
     else:
         media_buttons = [
-            InlineKeyboardButton(text="🖼 Добавить фото", callback_data=f"add_photo:{draft_id}"),
+            InlineKeyboardButton(text=t("btn_add_photo", lang), callback_data=f"add_photo:{draft_id}"),
         ]
 
     toggle_btn = InlineKeyboardButton(
-        text="📄 Оригинал" if not show_original else "🤖 Показать AI версию",
+        text=t("btn_original", lang) if not show_original else t("btn_show_ai", lang),
         callback_data=f"toggle_original:{draft_id}:{'1' if show_original else '0'}",
     )
 
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="✅ Одобрить", callback_data=f"approve:{draft_id}"),
-            InlineKeyboardButton(text="❌ Отклонить", callback_data=f"reject:{draft_id}"),
+            InlineKeyboardButton(text=t("btn_approve", lang), callback_data=f"approve:{draft_id}"),
+            InlineKeyboardButton(text=t("btn_reject", lang), callback_data=f"reject:{draft_id}"),
         ],
         [
-            InlineKeyboardButton(text="✏️ Редактировать", callback_data=f"edit:{draft_id}"),
-            InlineKeyboardButton(text="👁 Предпросмотр", callback_data=f"preview:{draft_id}"),
+            InlineKeyboardButton(text=t("btn_edit", lang), callback_data=f"edit:{draft_id}"),
+            InlineKeyboardButton(text=t("btn_preview", lang), callback_data=f"preview:{draft_id}"),
         ],
         [toggle_btn],
         [
-            InlineKeyboardButton(text="🎨 Стиль", callback_data=f"ai_style:{draft_id}"),
-            InlineKeyboardButton(text="🔄 Регенерировать", callback_data=f"ai_regen:{draft_id}:news"),
+            InlineKeyboardButton(text=t("btn_ai_style", lang), callback_data=f"ai_style:{draft_id}"),
+            InlineKeyboardButton(text=t("btn_regen", lang), callback_data=f"ai_regen:{draft_id}:news"),
         ],
         media_buttons,
     ])
 
 
-def kb_ai_styles(draft_id: int) -> InlineKeyboardMarkup:
+def kb_approve_timing(draft_id: int, next_slot: str, lang: str = "ru") -> InlineKeyboardMarkup:
+    """Keyboard shown when user approves a post with a schedule configured."""
+    from app.i18n import t
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t("approve_btn_now", lang), callback_data=f"approve_now:{draft_id}")],
+        [InlineKeyboardButton(
+            text=t("approve_btn_scheduled", lang, slot=next_slot),
+            callback_data=f"approve_sched:{draft_id}",
+        )],
+    ])
+
+
+def kb_ai_styles(draft_id: int, lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="📋 Копировать", callback_data=f"ai_regen:{draft_id}:copy"),
-            InlineKeyboardButton(text="📰 Новостной", callback_data=f"ai_regen:{draft_id}:news"),
+            InlineKeyboardButton(text=t("style_copy", lang), callback_data=f"ai_regen:{draft_id}:copy"),
+            InlineKeyboardButton(text=t("style_news", lang), callback_data=f"ai_regen:{draft_id}:news"),
         ],
         [
-            InlineKeyboardButton(text="✂️ Кратко", callback_data=f"ai_regen:{draft_id}:short"),
-            InlineKeyboardButton(text="🔥 Виральный", callback_data=f"ai_regen:{draft_id}:viral"),
+            InlineKeyboardButton(text=t("style_short", lang), callback_data=f"ai_regen:{draft_id}:short"),
+            InlineKeyboardButton(text=t("style_viral", lang), callback_data=f"ai_regen:{draft_id}:viral"),
         ],
-        [InlineKeyboardButton(text="◀️ Назад", callback_data=f"style_back:{draft_id}")],
+        [InlineKeyboardButton(text=t("btn_back", lang), callback_data=f"style_back:{draft_id}")],
     ])
 
 
@@ -205,6 +219,7 @@ def kb_user_manage(user_id: int, current_role: str, is_active: bool = True) -> I
         [InlineKeyboardButton(text="🚀 Про", callback_data=f"admin_plan:{user_id}:pro")],
         [InlineKeyboardButton(text="♾ Безлимит", callback_data=f"admin_plan:{user_id}:business")],
         [InlineKeyboardButton(text="🆓 Сбросить на Free", callback_data=f"admin_plan:{user_id}:free")],
+        [InlineKeyboardButton(text="🎁 +3 дня триала", callback_data=f"extend_trial:{user_id}")],
         [InlineKeyboardButton(
             text="✅ Разблокировать" if not is_active else "🚫 Заблокировать",
             callback_data=f"ban_user:{user_id}"

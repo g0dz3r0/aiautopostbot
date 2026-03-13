@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.settings import settings
 from app.db.models import Project, SubscriptionPlan, User, UserRole
+from app.services import maintenance as _maintenance
 
 
 class TenantMiddleware(BaseMiddleware):
@@ -27,6 +28,11 @@ class TenantMiddleware(BaseMiddleware):
         if not session:
             return await handler(event, data)
 
+        # ── Защита от групп: бот работает только в личных чатах ──────────────
+        if self._is_group_event(event):
+            await self._leave_group(event, data)
+            return
+
         telegram_id = self._extract_telegram_id(event)
         if not telegram_id:
             return await handler(event, data)
@@ -35,6 +41,11 @@ class TenantMiddleware(BaseMiddleware):
             user = await self._get_or_create_user(session, telegram_id, event)
             self._apply_role_from_config(user)
             self._check_subscription_expiry(user)
+
+            # Технические работы — блокируем всех кроме супер-админа
+            if _maintenance.is_active() and user.role != UserRole.SUPER_ADMIN:
+                await self._send_maintenance_notice(event)
+                return
 
             # Заблокированный пользователь — не пускаем дальше
             if not user.is_active and user.role != UserRole.SUPER_ADMIN:
@@ -54,6 +65,7 @@ class TenantMiddleware(BaseMiddleware):
         except Exception as exc:  # noqa: BLE001
             import logging
             logging.getLogger(__name__).error("TenantMiddleware error: %s", exc, exc_info=True)
+            return  # не вызывать handler без user/project
 
         return await handler(event, data)
 
@@ -88,6 +100,8 @@ class TenantMiddleware(BaseMiddleware):
     async def _get_or_create_user(
         self, session: AsyncSession, telegram_id: int, event: TelegramObject
     ) -> User:
+        from sqlalchemy.exc import IntegrityError
+
         result = await session.execute(select(User).where(User.telegram_id == telegram_id))
         user = result.scalar_one_or_none()
 
@@ -104,7 +118,7 @@ class TenantMiddleware(BaseMiddleware):
         from datetime import datetime, timedelta, timezone
         from_user = self._extract_from_user(event)
         trial_expires = datetime.now(timezone.utc) + timedelta(days=3)
-        user = User(
+        new_user = User(
             telegram_id=telegram_id,
             username=from_user.username if from_user else None,
             full_name=from_user.full_name if from_user else None,
@@ -113,9 +127,15 @@ class TenantMiddleware(BaseMiddleware):
             subscription_expires_at=trial_expires,
             is_trial=True,
         )
-        session.add(user)
-        await session.flush()
-        return user
+        session.add(new_user)
+        try:
+            await session.flush()
+            return new_user
+        except IntegrityError:
+            # Race condition: другой воркер уже создал юзера — откатываем и читаем
+            await session.rollback()
+            result = await session.execute(select(User).where(User.telegram_id == telegram_id))
+            return result.scalar_one()
 
     def _extract_from_user(self, event: TelegramObject):
         for attr in ("from_user", "message", "callback_query"):
@@ -125,6 +145,107 @@ class TenantMiddleware(BaseMiddleware):
                 if hasattr(fu, "full_name"):
                     return fu
         return None
+
+    async def _send_maintenance_notice(self, event: TelegramObject) -> None:
+        """Send maintenance message with support button to the user."""
+        from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+        support = settings.support_username
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🙋 Написать в поддержку", url=f"https://t.me/{support}")],
+        ])
+        text = (
+            "🔧 <b>Технические работы</b>\n\n"
+            "Бот временно недоступен для обслуживания.\n"
+            "Пожалуйста, подождите — скоро всё заработает!"
+        )
+        _msg = getattr(event, "message", None)
+        _cbq = getattr(event, "callback_query", None)
+        if _cbq:
+            try:
+                await _cbq.answer("🔧 Технические работы. Скоро вернёмся!", show_alert=True)
+            except Exception:
+                pass
+            try:
+                cbq_msg = getattr(_cbq, "message", None)
+                if cbq_msg:
+                    await cbq_msg.answer(text, reply_markup=kb)
+            except Exception:
+                pass
+        elif _msg:
+            try:
+                await _msg.answer(text, reply_markup=kb)
+            except Exception:
+                pass
+
+    def _is_group_event(self, event: TelegramObject) -> bool:
+        """Returns True if the update originates from a group/supergroup (NOT channel)."""
+        GROUP_TYPES = {"group", "supergroup"}
+
+        # Check message chat type
+        msg = getattr(event, "message", None)
+        if msg:
+            chat = getattr(msg, "chat", None)
+            if chat and getattr(chat, "type", None) in GROUP_TYPES:
+                return True
+        # Check callback_query message chat type
+        cbq = getattr(event, "callback_query", None)
+        if cbq:
+            cbq_msg = getattr(cbq, "message", None)
+            if cbq_msg:
+                chat = getattr(cbq_msg, "chat", None)
+                if chat and getattr(chat, "type", None) in GROUP_TYPES:
+                    return True
+        # Check my_chat_member / chat_member updates
+        for attr in ("my_chat_member", "chat_member"):
+            mcm = getattr(event, attr, None)
+            if mcm:
+                chat = getattr(mcm, "chat", None)
+                if chat and getattr(chat, "type", None) in GROUP_TYPES:
+                    return True
+        return False
+
+    async def _leave_group(self, event: TelegramObject, data: Dict[str, Any]) -> None:
+        """Send a notice and immediately leave the group."""
+        import logging
+        log = logging.getLogger(__name__)
+
+        bot = data.get("bot")
+        if not bot:
+            return
+
+        # Determine chat_id from whichever update type triggered this
+        chat_id: int | None = None
+        for attr in ("message", "my_chat_member", "chat_member"):
+            obj = getattr(event, attr, None)
+            if obj:
+                chat = getattr(obj, "chat", None)
+                if chat:
+                    chat_id = getattr(chat, "id", None)
+                    break
+        cbq = getattr(event, "callback_query", None)
+        if not chat_id and cbq:
+            cbq_msg = getattr(cbq, "message", None)
+            if cbq_msg:
+                chat = getattr(cbq_msg, "chat", None)
+                if chat:
+                    chat_id = getattr(chat, "id", None)
+
+        if not chat_id:
+            return
+
+        try:
+            await bot.send_message(
+                chat_id,
+                "🚫 Этот бот работает только в личных сообщениях.\n"
+                "This bot only works in private messages.",
+            )
+        except Exception:
+            pass
+        try:
+            await bot.leave_chat(chat_id)
+            log.info("Left group chat_id=%s", chat_id)
+        except Exception as e:
+            log.warning("Failed to leave group %s: %s", chat_id, e)
 
     async def _get_or_create_project(self, session: AsyncSession, user: User) -> Project:
         result = await session.execute(select(Project).where(Project.user_id == user.id))

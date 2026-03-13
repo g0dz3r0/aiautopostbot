@@ -1,5 +1,9 @@
 """Super Admin handlers — управление платформой."""
+import logging
+
 from aiogram import F, Router
+
+logger = logging.getLogger(__name__)
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
@@ -22,7 +26,7 @@ router = Router()
 # ANALYTICS
 # ──────────────────────────────────────────────────────────────────────────────
 
-@router.message(F.text == "📊 Аналитика")
+@router.message(F.text.in_({"📊 Аналитика", "📊 Analytics"}))
 async def show_analytics(message: Message, session: AsyncSession, user: User):
     if not user.is_super_admin:
         return
@@ -89,26 +93,67 @@ async def show_finances(message: Message, session: AsyncSession, user: User):
 # USER MANAGEMENT
 # ──────────────────────────────────────────────────────────────────────────────
 
-@router.message(F.text == "👥 Пользователи")
-async def show_all_users(message: Message, session: AsyncSession, user: User):
-    if not user.is_super_admin:
-        return
+_USERS_PAGE_SIZE = 15
+
+
+async def _users_page_text(session: AsyncSession, page: int) -> tuple[str, int, int]:
+    """Возвращает (текст, текущая_страница, всего_страниц)."""
+    import html as _html
+    total = await session.scalar(select(func.count(User.id))) or 0
+    total_pages = max(1, (total + _USERS_PAGE_SIZE - 1) // _USERS_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
 
     result = await session.execute(
-        select(User).order_by(User.created_at.desc()).limit(20)
+        select(User)
+        .order_by(User.created_at.desc())
+        .offset(page * _USERS_PAGE_SIZE)
+        .limit(_USERS_PAGE_SIZE)
     )
     users = list(result.scalars().all())
 
-    import html as _html
     role_emoji = {UserRole.SUPER_ADMIN: "👑", UserRole.RESELLER: "🏪", UserRole.CUSTOMER: "👤"}
-    lines = [f"👥 <b>Пользователи (последние {len(users)}):</b>\n"]
+    plan_badge = {"free": "", "starter": " ⭐", "pro": " 🚀", "business": " ♾"}
+    lines = [f"👥 <b>Пользователи</b> — всего {total} (стр. {page+1}/{total_pages})\n"]
     for u in users:
         emoji = role_emoji.get(u.role, "•")
         name = _html.escape(u.full_name or u.username or f"ID:{u.telegram_id}")
-        plan = f" [{u.subscription_plan.value}]" if u.is_reseller else ""
-        lines.append(f"{emoji} {name}{plan} — /user_{u.id}")
+        badge = plan_badge.get(u.subscription_plan.value, "")
+        status = "" if u.is_active else " 🚫"
+        date = u.created_at.strftime("%d.%m.%y")
+        lines.append(f"{emoji} <b>{name}</b>{badge}{status}\n   └ {u.telegram_id} · {date} · /user_{u.id}")
+    return "\n".join(lines), page, total_pages
 
-    await message.answer("\n".join(lines), parse_mode="HTML")
+
+def _kb_users_pager(page: int, total_pages: int) -> "InlineKeyboardMarkup":
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"users_page:{page-1}"))
+    if page < total_pages - 1:
+        nav.append(InlineKeyboardButton(text="Вперёд ▶️", callback_data=f"users_page:{page+1}"))
+    rows = [nav] if nav else []
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.message(F.text.in_({"👥 Все пользователи", "👥 Users", "👥 Пользователи"}))
+async def show_all_users(message: Message, session: AsyncSession, user: User):
+    if not user.is_super_admin:
+        return
+    text, page, total_pages = await _users_page_text(session, 0)
+    await message.answer(text, parse_mode="HTML", reply_markup=_kb_users_pager(page, total_pages))
+
+
+@router.callback_query(F.data.startswith("users_page:"))
+async def cb_users_page(callback: CallbackQuery, session: AsyncSession, user: User):
+    if not user.is_super_admin:
+        await callback.answer("⛔ Нет доступа", show_alert=True)
+        return
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    page = int(callback.data.split(":")[1])
+    text, page, total_pages = await _users_page_text(session, page)
+    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=_kb_users_pager(page, total_pages))
+    await callback.answer()
 
 
 @router.message(F.text.regexp(r"^/user_\d+$"))
@@ -161,6 +206,7 @@ async def cb_set_role(callback: CallbackQuery, session: AsyncSession, user: User
         return
 
     new_role = UserRole(role_str)
+    logger.info(f"ADMIN ACTION: user #{user.id} set role {new_role.value} for user #{user_id}")
     target.role = new_role
 
     # Если стал реселлером — создаём магазин если нет
@@ -203,6 +249,7 @@ async def cb_ban_user(callback: CallbackQuery, session: AsyncSession, user: User
     await session.commit()
 
     status = "разблокирован" if target.is_active else "заблокирован"
+    logger.info(f"ADMIN ACTION: user #{user.id} {status} user #{user_id}")
     await callback.answer(f"✅ Пользователь {status}", show_alert=True)
     try:
         await callback.message.edit_reply_markup(
@@ -236,6 +283,39 @@ async def show_all_shops(message: Message, session: AsyncSession, user: User):
         lines.append(f"{status} {s.shop_name} (комиссия: {s.commission_rate}%)")
 
     await message.answer("\n".join(lines), parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("extend_trial:"))
+async def cb_extend_trial(callback: CallbackQuery, session: AsyncSession, user: User):
+    if not user.is_super_admin:
+        await callback.answer("⛔ Нет доступа", show_alert=True)
+        return
+
+    assert callback.data
+    user_id = int(callback.data.split(":")[1])
+    result = await session.execute(select(User).where(User.id == user_id))
+    target = result.scalar_one_or_none()
+    if not target:
+        await callback.answer("Пользователь не найден", show_alert=True)
+        return
+
+    from datetime import datetime, timezone, timedelta
+    now = datetime.now(timezone.utc)
+
+    # Если подписка уже есть — продлеваем от текущего конца, иначе от сейчас
+    if target.subscription_expires_at and target.subscription_expires_at > now:
+        target.subscription_expires_at += timedelta(days=3)
+    else:
+        # Если на Free — даём Pro на 3 дня как триал
+        if target.subscription_plan == SubscriptionPlan.FREE:
+            target.subscription_plan = SubscriptionPlan.PRO
+        target.subscription_expires_at = now + timedelta(days=3)
+
+    target.is_trial = True
+    await session.commit()
+
+    exp = target.subscription_expires_at.strftime("%d.%m.%Y %H:%M")
+    await callback.answer(f"✅ Триал продлён до {exp}", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("admin_plan:"))
@@ -277,7 +357,7 @@ async def cb_admin_plan(callback: CallbackQuery, session: AsyncSession, user: Us
 # 💰 ДОХОД
 # ──────────────────────────────────────────────────────────────────────────────
 
-@router.message(F.text == "💰 Доход")
+@router.message(F.text.in_({"💰 Доход", "💰 Revenue"}))
 async def show_revenue(message: Message, session: AsyncSession, user: User):
     if not user.is_super_admin:
         return
@@ -358,7 +438,7 @@ class BroadcastState(StatesGroup):
     confirm = State()
 
 
-@router.message(F.text == "📣 Рассылка")
+@router.message(F.text.in_({"📣 Рассылка", "📣 Broadcast"}))
 async def broadcast_start(message: Message, user: User, state: FSMContext):
     if not user.is_super_admin:
         return
@@ -455,3 +535,40 @@ async def broadcast_send(callback: CallbackQuery, session: AsyncSession, user: U
         f"📨 Отправлено: <b>{sent}</b>\n"
         f"❌ Не доставлено: <b>{failed}</b>",
     )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 🔧 ТЕХНИЧЕСКИЕ РАБОТЫ
+# ──────────────────────────────────────────────────────────────────────────────
+
+_MAINT_BTNS = frozenset([
+    "🔧 Тех. работы", "🔧 Выкл. тех. работы",
+    "🔧 Maintenance", "🔧 Disable maintenance",
+])
+
+
+@router.message(F.text.in_(_MAINT_BTNS))
+async def toggle_maintenance(message: Message, user: User):
+    if not user.is_super_admin:
+        return
+
+    from app.services import maintenance as _maintenance
+    from app.i18n import get_lang
+    from app.bot.handlers.common import kb_admin
+
+    active = _maintenance.toggle()
+    lang = get_lang(user)
+
+    if active:
+        status_text = (
+            "🔧 <b>Технические работы включены</b>\n\n"
+            "Все пользователи получат сообщение о техработах.\n"
+            "Нажми кнопку снова чтобы выключить."
+        )
+    else:
+        status_text = (
+            "✅ <b>Технические работы выключены</b>\n\n"
+            "Бот снова доступен всем пользователям."
+        )
+
+    await message.answer(status_text, reply_markup=kb_admin(lang))

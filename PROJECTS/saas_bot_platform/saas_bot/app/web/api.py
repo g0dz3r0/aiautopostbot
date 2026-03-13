@@ -2,12 +2,28 @@
 Dashboard API — REST endpoints для веб-кабинета.
 """
 import logging
+import time
+from collections import defaultdict
 from typing import Optional
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+# ── Простой in-memory rate limiter ────────────────────────────────────────────
+_rate_store: dict = defaultdict(list)
+_RATE_WINDOW = 60   # секунд
+_RATE_LIMIT = 10    # запросов в окне
+
+
+def _check_rate_limit(ip: str) -> None:
+    now = time.time()
+    hits = [t for t in _rate_store[ip] if now - t < _RATE_WINDOW]
+    hits.append(now)
+    _rate_store[ip] = hits
+    if len(hits) > _RATE_LIMIT:
+        raise HTTPException(status_code=429, detail="Too many requests")
 
 from app.db.models import (
     PostDraft, PostStatus, Project, Source, SourceStatus, User, UserRole
@@ -42,13 +58,21 @@ async def get_current_user(
 
 @router.post("/auth/telegram")
 async def auth_telegram(request: Request, response: Response):
+    ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(ip)
     data = await request.json()
     data_copy = dict(data)
     if not verify_telegram_auth(data_copy):
         raise HTTPException(status_code=403, detail="Invalid Telegram auth")
     telegram_id = int(data["id"])
     token = create_token(telegram_id)
-    response.set_cookie("auth_token", token, httponly=True, max_age=7*24*3600, samesite="lax")
+    response.set_cookie(
+        "auth_token", token,
+        httponly=True,
+        max_age=24 * 3600,
+        samesite="strict",
+        secure=False,  # поставь True если используешь HTTPS
+    )
     return {"ok": True}
 
 
@@ -143,6 +167,8 @@ async def get_queue(
     limit: int = 10,
     offset: int = 0,
 ):
+    limit = max(1, min(limit, 50))
+    offset = max(0, offset)
     result = await session.execute(select(Project).where(Project.user_id == user.id))
     project = result.scalar_one_or_none()
     if not project:

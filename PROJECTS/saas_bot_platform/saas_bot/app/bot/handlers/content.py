@@ -11,24 +11,71 @@ from aiogram.types import (
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.bot.keyboards import kb_moderation, kb_ai_styles
+from app.bot.keyboards import kb_moderation, kb_ai_styles, kb_approve_timing
 from app.db.models import (
     PostDraft, PostStatus, Project, Source,
     SourceStatus, SourceType, User, UserRole, SubscriptionPlan,
 )
 from app.services.subscription_service import PLAN_LIMITS, subscription_service
+from app.i18n import get_lang, t
 
 router = Router()
 
 import json
+from datetime import datetime, timezone
 
-# Все кнопки главного меню
+
+def _next_slot(schedule_json: str) -> str | None:
+    """Returns the next scheduled time slot (HH:MM) after the current UTC time."""
+    try:
+        slots = json.loads(schedule_json)
+        if not slots:
+            return None
+        now = datetime.now(timezone.utc)
+        now_minutes = now.hour * 60 + now.minute
+        parsed = sorted(slots, key=lambda s: int(s.split(":")[0]) * 60 + int(s.split(":")[1]))
+        for slot in parsed:
+            h, m = map(int, slot.split(":"))
+            if h * 60 + m > now_minutes:
+                return slot
+        return parsed[0]  # wrap around: first slot of next day
+    except Exception:
+        return None
+
+
+# Все кнопки главного меню (RU + EN)
 _MENU_BUTTONS = frozenset([
-    "📝 Очередь постов", "📢 Мои каналы", "📊 Аналитика",
-    "👤 Профиль", "ℹ️ Помощь", "📡 Мои источники",
-    "➕ Добавить источник", "💰 Доход", "📣 Рассылка",
-    "👥 Пользователи", "🔓 Купить доступ",
+    "📝 Очередь постов", "📝 Post Queue",
+    "📢 Мои каналы", "📢 My Channels",
+    "📊 Аналитика", "📊 Analytics",
+    "👤 Профиль", "👤 Profile",
+    "ℹ️ Помощь", "ℹ️ Help",
+    "📡 Мои источники", "📡 My Sources",
+    "➕ Добавить источник", "➕ Add Source",
+    "💰 Доход", "💰 Revenue",
+    "📣 Рассылка", "📣 Broadcast",
+    "👥 Пользователи", "👥 Users",
+    "🔓 Купить доступ", "🔓 Buy Access",
+    "⚙️ Настройки", "⚙️ Settings",
+    "🔗 Рефералка", "🔗 Referral",
+    "🔧 Тех. работы", "🔧 Выкл. тех. работы",
+    "🔧 Maintenance", "🔧 Disable maintenance",
 ])
+
+_QUEUE_BTNS = {"📝 Очередь постов", "📝 Post Queue"}
+_SOURCES_BTNS = {"📡 Мои источники", "📡 My Sources"}
+_ADD_SOURCE_BTNS = {"➕ Добавить источник", "➕ Add Source"}
+_CHANNELS_BTNS = {"📢 Мои каналы", "📢 My Channels"}
+_ANALYTICS_BTNS = {"📊 Аналитика", "📊 Analytics"}
+_PROFILE_BTNS = {"👤 Профиль", "👤 Profile"}
+_HELP_BTNS = {"ℹ️ Помощь", "ℹ️ Help"}
+_BUY_BTNS = {"🔓 Купить доступ", "🔓 Buy Access"}
+_REVENUE_BTNS = {"💰 Доход", "💰 Revenue"}
+_BROADCAST_BTNS = {"📣 Рассылка", "📣 Broadcast"}
+_USERS_BTNS = {"👥 Пользователи", "👥 Users"}
+_SETTINGS_BTNS = {"⚙️ Настройки", "⚙️ Settings"}
+_REFERRAL_BTNS = {"🔗 Рефералка", "🔗 Referral"}
+_MAINT_BTNS = {"🔧 Тех. работы", "🔧 Выкл. тех. работы", "🔧 Maintenance", "🔧 Disable maintenance"}
 
 
 @router.message(StateFilter("*"), F.text.in_(_MENU_BUTTONS))
@@ -42,34 +89,41 @@ async def cancel_any_fsm_on_menu(
         await state.clear()
 
     txt = message.text
-    if txt == "📝 Очередь постов":
+    if txt in _QUEUE_BTNS:
         await show_queue(message, session, user, project)
-    elif txt == "📡 Мои источники":
+    elif txt in _SOURCES_BTNS:
         await show_my_sources(message, session, user, project)
-    elif txt == "➕ Добавить источник":
+    elif txt in _ADD_SOURCE_BTNS:
         await add_source_start(message, state, session, user, project)
-    elif txt == "📢 Мои каналы":
+    elif txt in _CHANNELS_BTNS:
         await show_channels(message, session, user, project)
-    elif txt == "📊 Аналитика":
+    elif txt in _ANALYTICS_BTNS:
         await show_analytics(message, session, user, project)
-    elif txt == "👤 Профиль":
+    elif txt in _PROFILE_BTNS:
         from app.bot.handlers.subscription import show_profile
         await show_profile(message, user)
-    elif txt == "ℹ️ Помощь":
+    elif txt in _HELP_BTNS:
         from app.bot.handlers.common import cmd_help
         await cmd_help(message, user)
-    elif txt == "🔓 Купить доступ":
+    elif txt in _BUY_BTNS:
         from app.bot.handlers.common import show_buy_access
         await show_buy_access(message, user, session)
-    elif txt == "💰 Доход":
+    elif txt in _REVENUE_BTNS:
         from app.bot.handlers.admin import show_revenue
         await show_revenue(message, session, user)
-    elif txt == "📣 Рассылка":
+    elif txt in _BROADCAST_BTNS:
         from app.bot.handlers.admin import broadcast_start
         await broadcast_start(message, user, state)
-    elif txt == "👥 Пользователи":
+    elif txt in _USERS_BTNS:
         from app.bot.handlers.admin import show_all_users
         await show_all_users(message, session, user)
+    elif txt in _SETTINGS_BTNS:
+        await show_settings(message, session, user, project)
+    elif txt in _REFERRAL_BTNS:
+        await show_referral(message, session, user)
+    elif txt in _MAINT_BTNS:
+        from app.bot.handlers.admin import toggle_maintenance
+        await toggle_maintenance(message, user)
 
 def _get_target_channels(source) -> list:
     """Получает список целевых каналов источника."""
@@ -112,6 +166,10 @@ class AddSourceState(StatesGroup):
 class EditFooterState(StatesGroup):
     waiting_footer = State()  # ждём текст нового футера
 
+class SettingsState(StatesGroup):
+    waiting_schedule = State()
+    waiting_blacklist = State()
+
 
 class AddChannelState(StatesGroup):
     waiting_channel = State()
@@ -141,8 +199,8 @@ def _has_access(user: User) -> bool:
     return user.role == UserRole.SUPER_ADMIN or user.subscription_plan != SubscriptionPlan.FREE
 
 
-def _no_access_msg() -> str:
-    return "🔒 Эта функция доступна по подписке.\n\nНажми 🔓 <b>Купить доступ</b>"
+def _no_access_msg(lang: str = "ru") -> str:
+    return t("no_access_msg", lang)
 
 
 async def _safe_edit(message: Message, text: str, reply_markup=None) -> None:
@@ -160,10 +218,11 @@ async def _safe_edit(message: Message, text: str, reply_markup=None) -> None:
 # МОИ КАНАЛЫ
 # ──────────────────────────────────────────────────────────────────────────────
 
-@router.message(F.text == "📢 Мои каналы")
+@router.message(F.text.in_({"📢 Мои каналы", "📢 My Channels"}))
 async def show_channels(message: Message, session: AsyncSession, user: User, project: Project):
+    lang = get_lang(user)
     if not _has_access(user):
-        await message.answer(_no_access_msg())
+        await message.answer(_no_access_msg(lang))
         return
 
     if user.role == UserRole.SUPER_ADMIN:
@@ -190,22 +249,32 @@ async def show_channels(message: Message, session: AsyncSession, user: User, pro
         except Exception:
             pass
 
-    text = f"📢 <b>Мои каналы</b> ({len(channels)}/{max_ch})\n\n"
-    if channels:
-        for i, ch in enumerate(channels, 1):
-            has_footer = "✏️" if footers.get(ch) else "➕"
-            text += f"{i}. <code>{ch}</code> {has_footer}\n"
-        text += "\n⚠️ Бот должен быть администратором в каждом канале!"
+    if lang == "ru":
+        text = f"📢 <b>Мои каналы</b> ({len(channels)}/{max_ch})\n\n"
+        if channels:
+            for i, ch in enumerate(channels, 1):
+                has_footer = "✏️" if footers.get(ch) else "➕"
+                text += f"{i}. <code>{ch}</code> {has_footer}\n"
+            text += "\n⚠️ Бот должен быть администратором в каждом канале!"
+        else:
+            text += "Каналов пока нет.\n\nДобавь первый канал — бот будет публиковать туда посты."
     else:
-        text += "Каналов пока нет.\n\nДобавь первый канал — бот будет публиковать туда посты."
+        text = f"📢 <b>My Channels</b> ({len(channels)}/{max_ch})\n\n"
+        if channels:
+            for i, ch in enumerate(channels, 1):
+                has_footer = "✏️" if footers.get(ch) else "➕"
+                text += f"{i}. <code>{ch}</code> {has_footer}\n"
+            text += "\n⚠️ The bot must be an administrator in each channel!"
+        else:
+            text += "No channels yet.\n\nAdd your first channel — the bot will post there."
 
     buttons = []
     if len(channels) < max_ch:
-        buttons.append([InlineKeyboardButton(text="➕ Добавить канал", callback_data="channel:add")])
+        buttons.append([InlineKeyboardButton(text=t("btn_add_channel", lang), callback_data="channel:add")])
     if channels:
-        buttons.append([InlineKeyboardButton(text="🗑 Удалить канал", callback_data="channel:delete")])
-        buttons.append([InlineKeyboardButton(text="📝 Настроить футеры", callback_data="channel:footers")])
-        buttons.append([InlineKeyboardButton(text="🖼 Водяные знаки", callback_data="channel:watermarks")])
+        buttons.append([InlineKeyboardButton(text=t("btn_delete_channel", lang), callback_data="channel:delete")])
+        buttons.append([InlineKeyboardButton(text=t("btn_configure_footers", lang), callback_data="channel:footers")])
+        buttons.append([InlineKeyboardButton(text=t("btn_watermarks", lang), callback_data="channel:watermarks")])
 
     kb = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
     await message.answer(text, reply_markup=kb)
@@ -234,12 +303,7 @@ async def process_channel(message: Message, state: FSMContext, session: AsyncSes
     channel = message.text.strip() if message.text else ""
 
     # Отмена при нажатии на любую кнопку меню
-    if channel == "/cancel" or channel in [
-        "📝 Очередь постов", "📢 Мои каналы", "📊 Аналитика",
-        "👤 Профиль", "ℹ️ Помощь", "📡 Мои источники",
-        "➕ Добавить источник", "💰 Доход", "📣 Рассылка",
-        "👥 Пользователи", "🔓 Купить доступ",
-    ]:
+    if channel == "/cancel" or channel in _MENU_BUTTONS:
         await state.clear()
         await message.answer("❌ Добавление канала отменено.")
         return
@@ -599,7 +663,8 @@ async def cb_edit_footer(callback: CallbackQuery, state: FSMContext, project: Pr
 @router.message(EditFooterState.waiting_footer)
 async def process_footer_text(message: Message, state: FSMContext, session: AsyncSession, project: Project):
     import json
-    text = (message.text or "").strip()
+    text = (message.html_text or message.text or "").strip()
+    text = text.replace('\u201c', '"').replace('\u201d', '"').replace('\u2018', "'").replace('\u2019', "'")
 
     if text == "/cancel":
         await state.clear()
@@ -645,10 +710,11 @@ async def process_footer_text(message: Message, state: FSMContext, session: Asyn
             f"✅ Футер для {ch} сохранён!\n\nПредпросмотр:\n{plain_preview}",
         )
 
-@router.message(F.text == "➕ Добавить источник")
+@router.message(F.text.in_({"➕ Добавить источник", "➕ Add Source"}))
 async def add_source_start(message: Message, state: FSMContext, session: AsyncSession, user: User, project: Project):
+    lang = get_lang(user)
     if not _has_access(user):
-        await message.answer(_no_access_msg())
+        await message.answer(_no_access_msg(lang))
         return
 
     can, msg = await subscription_service.check_source_limit(session, user, project.id)
@@ -968,13 +1034,15 @@ async def cb_new_src_save(
 # АНАЛИТИКА
 # ──────────────────────────────────────────────────────────────────────────────
 
-@router.message(F.text == "📊 Аналитика")
+@router.message(F.text.in_({"📊 Аналитика", "📊 Analytics"}))
 async def show_analytics(message: Message, session: AsyncSession, user: User, project: Project):
+    lang = get_lang(user)
     if not _has_access(user):
-        await message.answer(_no_access_msg())
+        await message.answer(_no_access_msg(lang))
         return
 
     import json
+    from datetime import timedelta
     channels = []
     if project.telegram_channel_id:
         try:
@@ -997,25 +1065,72 @@ async def show_analytics(message: Message, session: AsyncSession, user: User, pr
             PostDraft.project_id == project.id, PostDraft.status == PostStatus.PENDING_APPROVAL
         )
     ) or 0
-    published = await session.scalar(
+
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    week_ago = now - timedelta(days=7)
+    published_total = await session.scalar(
         select(func.count(PostDraft.id)).where(
-            PostDraft.project_id == project.id, PostDraft.status == PostStatus.APPROVED
+            PostDraft.project_id == project.id, PostDraft.status == PostStatus.PUBLISHED
+        )
+    ) or 0
+    published_week = await session.scalar(
+        select(func.count(PostDraft.id)).where(
+            PostDraft.project_id == project.id,
+            PostDraft.status == PostStatus.PUBLISHED,
+            PostDraft.published_at >= week_ago,
         )
     ) or 0
 
+    # Топ источники по количеству опубликованных постов
+    sources_result = await session.execute(
+        select(Source).where(Source.project_id == project.id).order_by(Source.total_collected.desc()).limit(5)
+    )
+    top_sources = sources_result.scalars().all()
+
     limits = PLAN_LIMITS[user.subscription_plan]
+    from app.db.models import SubscriptionPlan as _SP
+    max_p = limits['max_posts_per_month']
+    max_src = limits['max_sources']
+    posts_str = "∞" if max_p >= 9999 else str(max_p)
+    src_str = "∞" if max_src >= 9999 else str(max_src)
     channels_text = ", ".join(channels) if channels else "не настроены"
+
+    if user.subscription_plan == _SP.LIFETIME:
+        exp_str = "♾️ Навсегда"
+    elif user.subscription_expires_at:
+        exp_str = user.subscription_expires_at.strftime('%d.%m.%Y')
+    else:
+        exp_str = "—"
+
+    sources_block = ""
+    if top_sources:
+        sources_block = "\n\n📡 <b>Топ источники (собрано):</b>\n"
+        for src in top_sources:
+            sources_block += f"  • {src.name}: {src.total_collected or 0} постов\n"
+
+    # Расписание
+    schedule_text = ""
+    if project.post_schedule:
+        try:
+            slots = json.loads(project.post_schedule)
+            schedule_text = f"\n⏰ <b>Расписание:</b> {', '.join(slots)}"
+        except Exception:
+            pass
 
     await message.answer(
         f"📊 <b>Аналитика</b>\n\n"
         f"📢 <b>Каналы:</b> {channels_text}\n\n"
-        f"📡 <b>Источники:</b> {total_sources}/{limits['max_sources']} (активных: {active_sources})\n\n"
+        f"📡 <b>Источники:</b> {total_sources}/{src_str} (активных: {active_sources})\n\n"
         f"📝 <b>Посты:</b>\n"
         f"  На проверке: {pending}\n"
-        f"  Опубликовано: {published}\n"
-        f"  В этом месяце: {user.posts_used_this_month}/{limits['max_posts_per_month']}\n\n"
+        f"  Опубликовано за неделю: {published_week}\n"
+        f"  Всего опубликовано: {published_total}\n"
+        f"  В этом месяце: {user.posts_used_this_month}/{posts_str}\n\n"
         f"💳 <b>План:</b> {limits['name']}\n"
-        f"📅 <b>До:</b> {user.subscription_expires_at.strftime('%d.%m.%Y') if user.subscription_expires_at else '—'}"
+        f"📅 <b>До:</b> {exp_str}"
+        f"{schedule_text}"
+        f"{sources_block}"
     )
 
 
@@ -1075,7 +1190,7 @@ def _build_post_display(draft: "PostDraft", sources_map: dict) -> str:  # type: 
     return display_text
 
 
-@router.message(F.text == "📝 Очередь постов")
+@router.message(F.text.in_({"📝 Очередь постов", "📝 Post Queue"}))
 async def show_queue(message: Message, session: AsyncSession, user: User, project: Project):
     await _show_queue_page(message, session, user, project, page=0)
 
@@ -1084,7 +1199,7 @@ async def _show_queue_page(
     message: Message, session: AsyncSession, user: User, project: Project, page: int = 0
 ) -> None:
     if not _has_access(user):
-        await message.answer(_no_access_msg())
+        await message.answer(_no_access_msg(get_lang(user)))
         return
 
     # Общее количество постов в очереди
@@ -1136,10 +1251,11 @@ async def _show_queue_page(
     ]])
     await message.answer(header_msg, reply_markup=header_kb)
 
+    lang = get_lang(user)
     for draft in drafts:
         display_text = _build_post_display(draft, sources_map)
         has_media = bool(draft.media_url or draft.custom_media)
-        kb = kb_moderation(draft.id, has_media=has_media)
+        kb = kb_moderation(draft.id, has_media=has_media, lang=lang)
 
         if draft.custom_media:
             try:
@@ -1248,27 +1364,100 @@ async def cb_approve(callback: CallbackQuery, session: AsyncSession, user: User,
     )
     draft = result.scalar_one_or_none()
     if not draft:
-        await callback.answer("Пост не найден", show_alert=True)
+        await callback.answer(t("post_not_found", get_lang(user)), show_alert=True)
         return
+
+    # If project has a schedule — ask the user when to publish
+    if project.post_schedule:
+        next_slot = _next_slot(project.post_schedule) or "—"
+        lang = get_lang(user)
+        await callback.answer()
+        await callback.message.answer(
+            t("approve_choose_time", lang),
+            reply_markup=kb_approve_timing(draft_id, next_slot, lang),
+        )
+        return
+
+    # No schedule — publish immediately (original behaviour)
     draft.status = PostStatus.APPROVED
     draft.approved_by = user.telegram_id
     await subscription_service.increment_post_usage(user)
     await session.commit()
 
-    # Публикуем сразу в канал
     from app.services.publisher_service import publish_post
-    bot = callback.bot
-    ok = await publish_post(bot, session, draft)
+    ok = await publish_post(callback.bot, session, draft)
+    lang = get_lang(user)
     if ok:
         channel = draft.published_to_channel or "канал"
-        await _safe_edit(callback.message, f"✅ Опубликовано в <code>{channel}</code>!")
+        await _safe_edit(callback.message, t("approve_published_now", lang, channel=channel))
     else:
-        await _safe_edit(
-            callback.message,
-            "⚠️ Пост одобрен, но не удалось отправить в канал.\n"
-            "Проверь что бот добавлен как администратор в канал."
-        )
-    await callback.answer("✅ Опубликовано!")
+        await _safe_edit(callback.message, t("approve_no_channel", lang))
+    await callback.answer(t("approve_answer", lang))
+
+
+@router.callback_query(F.data.startswith("approve_now:"))
+async def cb_approve_now(callback: CallbackQuery, session: AsyncSession, user: User, project: Project):
+    """User chose to publish the post right now (ignoring schedule)."""
+    assert callback.data
+    assert callback.bot
+    assert isinstance(callback.message, Message)
+    draft_id = int(callback.data.split(":")[1])
+    can, msg = await subscription_service.check_post_limit(user)
+    if not can:
+        await callback.answer(msg, show_alert=True)
+        return
+    result = await session.execute(
+        select(PostDraft).where(PostDraft.id == draft_id, PostDraft.project_id == project.id)
+    )
+    draft = result.scalar_one_or_none()
+    if not draft:
+        await callback.answer(t("post_not_found", get_lang(user)), show_alert=True)
+        return
+
+    draft.status = PostStatus.APPROVED
+    draft.approved_by = user.telegram_id
+    await subscription_service.increment_post_usage(user)
+    await session.commit()
+
+    from app.services.publisher_service import publish_post
+    ok = await publish_post(callback.bot, session, draft)
+    lang = get_lang(user)
+    if ok:
+        channel = draft.published_to_channel or "канал"
+        await _safe_edit(callback.message, t("approve_published_now", lang, channel=channel))
+    else:
+        await _safe_edit(callback.message, t("approve_no_channel", lang))
+    await callback.answer(t("approve_answer", lang))
+
+
+@router.callback_query(F.data.startswith("approve_sched:"))
+async def cb_approve_scheduled(callback: CallbackQuery, session: AsyncSession, user: User, project: Project):
+    """User chose to publish the post at the next scheduled time slot."""
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    draft_id = int(callback.data.split(":")[1])
+    can, msg = await subscription_service.check_post_limit(user)
+    if not can:
+        await callback.answer(msg, show_alert=True)
+        return
+    result = await session.execute(
+        select(PostDraft).where(PostDraft.id == draft_id, PostDraft.project_id == project.id)
+    )
+    draft = result.scalar_one_or_none()
+    if not draft:
+        await callback.answer(t("post_not_found", get_lang(user)), show_alert=True)
+        return
+
+    draft.status = PostStatus.APPROVED
+    draft.approved_by = user.telegram_id
+    await subscription_service.increment_post_usage(user)
+    await session.commit()
+
+    lang = get_lang(user)
+    next_slot = _next_slot(project.post_schedule) if project.post_schedule else None
+    slot_str = next_slot or "—"
+    await _safe_edit(callback.message, t("approve_queued", lang, slot=slot_str))
+    await callback.answer(t("approve_queued_answer", lang))
 
 
 @router.callback_query(F.data.startswith("reject:"))
@@ -1311,6 +1500,7 @@ async def _save_media_and_reply(
     project: Project,
     file_id: str,
     media_type: str,
+    user: "User | None" = None,
 ) -> None:
     """Общая логика сохранения медиа (фото/видео/GIF) после выбора пользователя."""
     data = await state.get_data()
@@ -1330,7 +1520,8 @@ async def _save_media_and_reply(
     await state.clear()
 
     assert draft_id is not None
-    kb = kb_moderation(draft_id, has_media=True)
+    _lang = get_lang(user) if user else "ru"
+    kb = kb_moderation(draft_id, has_media=True, lang=_lang)
     ai_text = draft.rewritten_text or draft.original_text or ""
     caption = f"✅ Медиа обновлено!\n\n{ai_text}"[:1024]
     try:
@@ -1351,6 +1542,7 @@ async def process_photo(message: Message, state: FSMContext, session: AsyncSessi
         message, state, session, project,
         file_id=message.photo[-1].file_id,
         media_type="photo",
+        user=user,
     )
 
 
@@ -1361,6 +1553,7 @@ async def process_video(message: Message, state: FSMContext, session: AsyncSessi
         message, state, session, project,
         file_id=message.video.file_id,
         media_type="video",
+        user=user,
     )
 
 
@@ -1371,17 +1564,14 @@ async def process_animation(message: Message, state: FSMContext, session: AsyncS
         message, state, session, project,
         file_id=message.animation.file_id,
         media_type="animation",
+        user=user,
     )
 
 
 @router.message(AddPhotoState.waiting_photo)
 async def process_photo_wrong(message: Message, state: FSMContext):
     """Пользователь прислал не фото/видео/GIF."""
-    if message.text and message.text in [
-        "📝 Очередь постов", "📢 Мои каналы", "📊 Аналитика",
-        "👤 Профиль", "ℹ️ Помощь", "📡 Мои источники",
-        "➕ Добавить источник", "/cancel"
-    ]:
+    if message.text and (message.text in _MENU_BUTTONS or message.text == "/cancel"):
         await state.clear()
         await message.answer("❌ Добавление медиа отменено.")
         return
@@ -1489,7 +1679,7 @@ async def cb_edit_post(callback: CallbackQuery, state: FSMContext):
 
 
 @router.message(EditPostState.waiting_text, F.text)
-async def process_edit_text(message: Message, state: FSMContext, session: AsyncSession, project: Project):
+async def process_edit_text(message: Message, state: FSMContext, session: AsyncSession, project: Project, user: User):
     data = await state.get_data()
     draft_id = data.get("draft_id")
 
@@ -1509,15 +1699,16 @@ async def process_edit_text(message: Message, state: FSMContext, session: AsyncS
     if draft.source_id:
         src = await session.get(Source, draft.source_id)
         source_name = src.name if src else ""
-    assert message.text
-    draft.rewritten_text = clean_post(message.text, source_name)
+    raw_text = message.html_text or message.text or ""
+    draft.rewritten_text = clean_post(raw_text, source_name)
     await session.commit()
 
     assert draft_id is not None
     has_media = bool(draft.media_url or draft.custom_media)
+    _lang = get_lang(user)
     await message.answer(
-        "✅ Текст обновлён!\n\nПост ждёт в очереди — одобри его когда будет готов.",
-        reply_markup=kb_moderation(draft_id, has_media=has_media)
+        "✅ Текст обновлён!\n\nПост ждёт в очереди — одобри его когда будет готов." if _lang == "ru" else "✅ Text updated!\n\nThe post is in the queue — approve it when ready.",
+        reply_markup=kb_moderation(draft_id, has_media=has_media, lang=_lang)
     )
     await state.clear()
 
@@ -1674,7 +1865,7 @@ async def cb_preview(callback: CallbackQuery, session: AsyncSession, project: Pr
 # ──────────────────────────────────────────────────────────────────────────────
 
 @router.callback_query(F.data.startswith("toggle_original:"))
-async def cb_toggle_original(callback: CallbackQuery, session: AsyncSession, project: Project):
+async def cb_toggle_original(callback: CallbackQuery, session: AsyncSession, project: Project, user: User):
     assert callback.data
     assert isinstance(callback.message, Message)
     parts = callback.data.split(":")
@@ -1696,15 +1887,17 @@ async def cb_toggle_original(callback: CallbackQuery, session: AsyncSession, pro
 
     await callback.answer()
 
+    _lang = get_lang(user)
     from app.services.publisher_service import sanitize_html as _sh
     if currently_showing_original:
         # Сейчас показан оригинал → переключаем на AI версию
         text = _sh(ai or orig)
-        kb = kb_moderation(draft_id, has_media=has_media, show_original=False)
+        kb = kb_moderation(draft_id, has_media=has_media, show_original=False, lang=_lang)
     else:
         # Сейчас показана AI версия → переключаем на оригинал
-        text = f"📄 <b>Оригинал:</b>\n{_sh(orig[:3500])}"
-        kb = kb_moderation(draft_id, has_media=has_media, show_original=True)
+        orig_label = "📄 <b>Оригинал:</b>" if _lang == "ru" else "📄 <b>Original:</b>"
+        text = f"{orig_label}\n{_sh(orig[:3500])}"
+        kb = kb_moderation(draft_id, has_media=has_media, show_original=True, lang=_lang)
 
     try:
         await callback.message.edit_text(text, reply_markup=kb)
@@ -1717,19 +1910,19 @@ async def cb_toggle_original(callback: CallbackQuery, session: AsyncSession, pro
 # ──────────────────────────────────────────────────────────────────────────────
 
 @router.callback_query(F.data.startswith("ai_style:"))
-async def cb_ai_style(callback: CallbackQuery):
+async def cb_ai_style(callback: CallbackQuery, user: User):
     assert callback.data
     assert isinstance(callback.message, Message)
     draft_id = int(callback.data.split(":")[1])
     await callback.answer()
     try:
-        await callback.message.edit_reply_markup(reply_markup=kb_ai_styles(draft_id))
+        await callback.message.edit_reply_markup(reply_markup=kb_ai_styles(draft_id, lang=get_lang(user)))
     except Exception:
         pass
 
 
 @router.callback_query(F.data.startswith("style_back:"))
-async def cb_style_back(callback: CallbackQuery, session: AsyncSession, project: Project):
+async def cb_style_back(callback: CallbackQuery, session: AsyncSession, project: Project, user: User):
     assert callback.data
     assert isinstance(callback.message, Message)
     draft_id = int(callback.data.split(":")[1])
@@ -1740,13 +1933,13 @@ async def cb_style_back(callback: CallbackQuery, session: AsyncSession, project:
     has_media = bool(draft.media_url or draft.custom_media) if draft else False
     await callback.answer()
     try:
-        await callback.message.edit_reply_markup(reply_markup=kb_moderation(draft_id, has_media=has_media))
+        await callback.message.edit_reply_markup(reply_markup=kb_moderation(draft_id, has_media=has_media, lang=get_lang(user)))
     except Exception:
         pass
 
 
 @router.callback_query(F.data.startswith("ai_regen:"))
-async def cb_ai_regen(callback: CallbackQuery, session: AsyncSession, project: Project):
+async def cb_ai_regen(callback: CallbackQuery, session: AsyncSession, project: Project, user: User):
     assert callback.data
     assert isinstance(callback.message, Message)
     parts = callback.data.split(":")
@@ -1768,10 +1961,10 @@ async def cb_ai_regen(callback: CallbackQuery, session: AsyncSession, project: P
     await callback.answer(f"⏳ Генерирую в стиле «{style_name}»...")
 
     orig = draft.original_text or ""
-    new_text = await rewrite_post(orig, style=style)
+    new_text = await rewrite_post(orig, style=style, user_groq_key=user.groq_api_key if hasattr(user, "groq_api_key") else None)
 
     if not new_text:
-        await callback.message.answer("❌ AI недоступен. Проверь OPENAI_API_KEY.")
+        await callback.message.answer("❌ AI недоступен. Добавь Groq API ключ в Профиле или обратись к поддержке.")
         return
 
     # Добавляем футер
@@ -1795,20 +1988,22 @@ async def cb_ai_regen(callback: CallbackQuery, session: AsyncSession, project: P
         f"🤖 <b>AI версия:</b>\n{ai_preview}"
     )
 
+    _lang = get_lang(user)
     try:
-        await callback.message.edit_text(new_msg, reply_markup=kb_moderation(draft_id, has_media=has_media))
+        await callback.message.edit_text(new_msg, reply_markup=kb_moderation(draft_id, has_media=has_media, lang=_lang))
     except Exception:
-        await callback.message.answer(new_msg, reply_markup=kb_moderation(draft_id, has_media=has_media))
+        await callback.message.answer(new_msg, reply_markup=kb_moderation(draft_id, has_media=has_media, lang=_lang))
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # 📡 МОИ ИСТОЧНИКИ
 # ──────────────────────────────────────────────────────────────────────────────
 
-@router.message(F.text == "📡 Мои источники")
+@router.message(F.text.in_({"📡 Мои источники", "📡 My Sources"}))
 async def show_my_sources(message: Message, session: AsyncSession, user: User, project: Project):
+    lang = get_lang(user)
     if not _has_access(user):
-        await message.answer(_no_access_msg())
+        await message.answer(_no_access_msg(lang))
         return
 
     result = await session.execute(
@@ -2211,3 +2406,254 @@ async def cb_edit_src_save(callback: CallbackQuery, session: AsyncSession, proje
         )
     except Exception:
         pass
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ⚙️ НАСТРОЙКИ (расписание + черный список)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _settings_kb(lang: str = "ru") -> InlineKeyboardMarkup:
+    if lang == "ru":
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⏰ Расписание публикаций", callback_data="settings:schedule")],
+            [InlineKeyboardButton(text="🚫 Черный список слов",   callback_data="settings:blacklist")],
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⏰ Publication schedule", callback_data="settings:schedule")],
+        [InlineKeyboardButton(text="🚫 Keyword blacklist",    callback_data="settings:blacklist")],
+    ])
+
+
+@router.message(F.text.in_({"⚙️ Настройки", "⚙️ Settings"}))
+async def show_settings(message: Message, session: AsyncSession, user: User, project: Project):
+    lang = get_lang(user)
+    if not _has_access(user):
+        await message.answer(_no_access_msg(lang))
+        return
+
+    if lang == "ru":
+        schedule_text = "выкл — публикую сразу"
+        blacklist_text = "не задан"
+    else:
+        schedule_text = "off — publish immediately"
+        blacklist_text = "not set"
+
+    if project.post_schedule:
+        try:
+            slots = json.loads(project.post_schedule)
+            schedule_text = ", ".join(slots) + " UTC" if slots else schedule_text
+        except Exception:
+            pass
+    if project.keyword_blacklist:
+        try:
+            words = json.loads(project.keyword_blacklist)
+            if lang == "ru":
+                blacklist_text = f"{len(words)} слов(а)" if words else blacklist_text
+            else:
+                blacklist_text = f"{len(words)} word(s)" if words else blacklist_text
+        except Exception:
+            pass
+
+    if lang == "ru":
+        await message.answer(
+            "⚙️ <b>Настройки проекта</b>\n\n"
+            "━━━━━━━━━━━━━━━\n"
+            "⏰ <b>РАСПИСАНИЕ ПУБЛИКАЦИЙ</b>\n"
+            "━━━━━━━━━━━━━━━\n"
+            f"Сейчас: <b>{schedule_text}</b>\n\n"
+            "Задай точное время когда бот публикует одобренные посты.\n"
+            "Пример: <code>09:00, 14:00, 19:00</code> (время UTC)\n"
+            "Без расписания — посты публикуются сразу после одобрения.\n\n"
+            "━━━━━━━━━━━━━━━\n"
+            "🚫 <b>ЧЕРНЫЙ СПИСОК СЛОВ</b>\n"
+            "━━━━━━━━━━━━━━━\n"
+            f"Сейчас: <b>{blacklist_text}</b>\n\n"
+            "Посты из источников, содержащие эти слова, автоматически\n"
+            "пропускаются ещё до AI-обработки.\n"
+            "Пример: <code>казино, ставки, реклама</code>\n\n"
+            "Нажми кнопку ниже для изменения:",
+            reply_markup=_settings_kb(lang),
+        )
+    else:
+        await message.answer(
+            "⚙️ <b>Project Settings</b>\n\n"
+            "━━━━━━━━━━━━━━━\n"
+            "⏰ <b>PUBLICATION SCHEDULE</b>\n"
+            "━━━━━━━━━━━━━━━\n"
+            f"Current: <b>{schedule_text}</b>\n\n"
+            "Set exact times when the bot publishes approved posts.\n"
+            "Example: <code>09:00, 14:00, 19:00</code> (UTC)\n"
+            "Without schedule — posts are published immediately after approval.\n\n"
+            "━━━━━━━━━━━━━━━\n"
+            "🚫 <b>KEYWORD BLACKLIST</b>\n"
+            "━━━━━━━━━━━━━━━\n"
+            f"Current: <b>{blacklist_text}</b>\n\n"
+            "Posts containing these words are automatically skipped\n"
+            "before AI processing.\n"
+            "Example: <code>casino, betting, advertisement</code>\n\n"
+            "Press the button below to change:",
+            reply_markup=_settings_kb(lang),
+        )
+
+
+@router.callback_query(F.data == "settings:schedule")
+async def cb_settings_schedule(callback: CallbackQuery, state: FSMContext, project: Project):
+    assert isinstance(callback.message, Message)
+    current = ""
+    if project.post_schedule:
+        try:
+            slots = json.loads(project.post_schedule)
+            current = ", ".join(slots)
+        except Exception:
+            pass
+
+    await state.set_state(SettingsState.waiting_schedule)
+    await callback.answer()
+    await callback.message.answer(
+        f"⏰ <b>Расписание публикаций</b>\n\n"
+        f"Текущее: <b>{current or 'не задано (публикую всегда)'}</b>\n\n"
+        f"Введи время публикаций через запятую (UTC):\n"
+        f"<code>09:00, 14:00, 19:00</code>\n\n"
+        f"Или напиши <b>off</b> чтобы отключить расписание.\n"
+        f"/cancel для отмены."
+    )
+
+
+@router.message(SettingsState.waiting_schedule, F.text)
+async def process_schedule(message: Message, state: FSMContext, session: AsyncSession, project: Project):
+    text = (message.text or "").strip()
+    if text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+    if text.lower() == "off":
+        project.post_schedule = None
+        await session.commit()
+        await state.clear()
+        await message.answer("✅ Расписание отключено. Посты публикуются сразу после одобрения.")
+        return
+
+    import re as _re
+    raw_slots = [s.strip() for s in text.replace(";", ",").split(",") if s.strip()]
+    valid_slots = []
+    for slot in raw_slots:
+        if _re.match(r"^\d{1,2}:\d{2}$", slot):
+            h, m = map(int, slot.split(":"))
+            if 0 <= h <= 23 and 0 <= m <= 59:
+                valid_slots.append(f"{h:02d}:{m:02d}")
+
+    if not valid_slots:
+        await message.answer("⚠️ Неверный формат. Пример: <code>09:00, 14:00, 19:00</code>")
+        return
+
+    project.post_schedule = json.dumps(valid_slots)
+    await session.commit()
+    await state.clear()
+    await message.answer(
+        f"✅ <b>Расписание сохранено:</b>\n"
+        f"{', '.join(valid_slots)} UTC\n\n"
+        f"Посты будут публиковаться только в эти временные слоты."
+    )
+
+
+@router.callback_query(F.data == "settings:blacklist")
+async def cb_settings_blacklist(callback: CallbackQuery, state: FSMContext, project: Project):
+    assert isinstance(callback.message, Message)
+    current_words = []
+    if project.keyword_blacklist:
+        try:
+            current_words = json.loads(project.keyword_blacklist)
+        except Exception:
+            pass
+
+    current_text = ", ".join(current_words) if current_words else "не задан"
+    await state.set_state(SettingsState.waiting_blacklist)
+    await callback.answer()
+    await callback.message.answer(
+        f"🚫 <b>Черный список слов</b>\n\n"
+        f"Текущий: <b>{current_text}</b>\n\n"
+        f"Введи слова через запятую:\n"
+        f"<code>казино, ставки, реклама</code>\n\n"
+        f"Посты содержащие эти слова будут автоматически пропускаться.\n"
+        f"Напиши <b>off</b> чтобы очистить список.\n"
+        f"/cancel для отмены."
+    )
+
+
+@router.message(SettingsState.waiting_blacklist, F.text)
+async def process_blacklist(message: Message, state: FSMContext, session: AsyncSession, project: Project):
+    text = (message.text or "").strip()
+    if text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+    if text.lower() == "off":
+        project.keyword_blacklist = None
+        await session.commit()
+        await state.clear()
+        await message.answer("✅ Черный список очищен.")
+        return
+
+    words = [w.strip().lower() for w in text.replace(";", ",").split(",") if w.strip()]
+    if not words:
+        await message.answer("⚠️ Введи хотя бы одно слово.")
+        return
+    if len(words) > 100:
+        await message.answer("⚠️ Максимум 100 слов в черном списке.")
+        return
+
+    project.keyword_blacklist = json.dumps(words)
+    await session.commit()
+    await state.clear()
+    await message.answer(
+        f"✅ <b>Черный список сохранён:</b> {len(words)} слов(а)\n"
+        f"<code>{', '.join(words[:20])}{'...' if len(words) > 20 else ''}</code>"
+    )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 🔗 РЕФЕРАЛКА
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.message(F.text.in_({"🔗 Рефералка", "🔗 Referral"}))
+async def show_referral(message: Message, session: AsyncSession, user: User):
+    import secrets as _secrets, string as _string
+    from sqlalchemy import func as _func
+
+    # Генерируем код если нет
+    if not user.referral_code:
+        alphabet = _string.ascii_letters + _string.digits
+        code = "".join(_secrets.choice(alphabet) for _ in range(8))
+        user.referral_code = code
+        await session.commit()
+
+    # Считаем рефералов
+    from app.db.models import User as _User
+    refs_count = await session.scalar(
+        select(_func.count(_User.id)).where(_User.referred_by_id == user.id)
+    ) or 0
+    rewarded = await session.scalar(
+        select(_func.count(_User.id)).where(
+            _User.referred_by_id == user.id,
+            _User.referral_rewarded == True,
+        )
+    ) or 0
+
+    me = await message.bot.get_me()
+    ref_link = f"https://t.me/{me.username}?start=ref_{user.referral_code}"
+
+    await message.answer(
+        f"🔗 <b>Реферальная программа</b>\n\n"
+        f"Пригласи друга — получи <b>+7 дней</b> к подписке!\n\n"
+        f"Когда твой реферал оплатит первую подписку — тебе автоматически\n"
+        f"начислится 7 дней бонуса.\n\n"
+        f"👥 Приглашено: <b>{refs_count}</b> чел.\n"
+        f"🎁 Награды получено: <b>{rewarded}</b>\n\n"
+        f"🔗 <b>Твоя реферальная ссылка:</b>\n"
+        f"<code>{ref_link}</code>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text="📤 Поделиться ссылкой",
+                url=f"https://t.me/share/url?url={ref_link}&text=Попробуй+этот+бот+для+автопостинга!"
+            )],
+        ]),
+    )

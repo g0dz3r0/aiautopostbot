@@ -14,7 +14,7 @@ from bs4 import BeautifulSoup
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.db.models import PostDraft, PostStatus, Project, Source, SourceStatus, SourceType
+from app.db.models import PostDraft, PostStatus, Project, Source, SourceStatus, SourceType, User
 from app.services.ai_service import rewrite_post, summarize_post
 
 
@@ -23,6 +23,35 @@ def _channel_to_url(source_url: str) -> str:
     url = url.replace("https://t.me/", "").replace("http://t.me/", "").replace("@", "")
     channel = url.split("/")[0]
     return f"https://t.me/s/{channel}"
+
+
+def _is_safe_url(url: str) -> bool:
+    """SSRF защита — блокирует внутренние адреса и опасные схемы."""
+    import ipaddress
+    from urllib.parse import urlparse
+    try:
+        p = urlparse(url)
+        if p.scheme not in ("http", "https"):
+            return False
+        host = p.hostname or ""
+        if not host:
+            return False
+        # Блокируем localhost и служебные имена
+        if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+            return False
+        # Блокируем внутренние IP-диапазоны
+        try:
+            addr = ipaddress.ip_address(host)
+            if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
+                return False
+        except ValueError:
+            pass  # не IP — продолжаем
+        # Блокируем cloud metadata endpoints
+        if host in ("169.254.169.254", "metadata.google.internal"):
+            return False
+        return True
+    except Exception:
+        return False
 
 
 
@@ -272,6 +301,10 @@ async def fetch_rss_posts(http_session: aiohttp.ClientSession, source_url: str, 
     import xml.etree.ElementTree as ET
     logger = logging.getLogger(__name__)
 
+    if not _is_safe_url(source_url):
+        logger.warning(f"RSS blocked unsafe URL: {source_url}")
+        return []
+
     try:
         async with http_session.get(
             source_url,
@@ -351,6 +384,9 @@ async def fetch_rss_posts(http_session: aiohttp.ClientSession, source_url: str, 
 
 async def fetch_channel_posts(session: aiohttp.ClientSession, source_url: str, limit: int = 20) -> list[dict]:
     url = _channel_to_url(source_url)
+    if not _is_safe_url(url):
+        logging.getLogger(__name__).warning(f"Telegram fetch blocked unsafe URL: {url}")
+        return []
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Accept-Language": "ru-RU,ru;q=0.9",
@@ -365,7 +401,7 @@ async def fetch_channel_posts(session: aiohttp.ClientSession, source_url: str, l
         return []
 
     soup = BeautifulSoup(html, "html.parser")
-    messages = soup.find_all("div", class_="tgme_widget_message", limit=limit)
+    messages = soup.find_all("div", class_="tgme_widget_message")[-limit:]
 
     posts = []
     for msg in messages:
@@ -427,6 +463,7 @@ async def parse_source(
     source: Source,
     http_session: aiohttp.ClientSession,
     is_initial: bool = False,
+    user_groq_key: Optional[str] = None,
 ) -> int:
     if source.source_type not in (SourceType.TELEGRAM, SourceType.RSS):
         return 0
@@ -460,6 +497,19 @@ async def parse_source(
     existing_hashes = {_text_hash(t) for t in existing_texts}
     existing_norm_hashes = {_normalized_hash(t) for t in existing_texts}
 
+    # Загружаем проект один раз для blacklist и footer
+    proj_result = await db_session.execute(select(Project).where(Project.id == source.project_id))
+    project = proj_result.scalar_one_or_none()
+
+    # Парсим черный список слов проекта
+    keyword_blacklist: list[str] = []
+    if project and project.keyword_blacklist:
+        try:
+            import json as _bj
+            keyword_blacklist = [kw.lower() for kw in _bj.loads(project.keyword_blacklist) if kw]
+        except Exception:
+            pass
+
     new_count = 0
     for post in posts:
         post_id = post.get("post_id") or ""
@@ -489,6 +539,14 @@ async def parse_source(
 
         base_text = post["text"]
 
+        # Проверяем черный список пользовательских ключевых слов
+        if keyword_blacklist:
+            base_lower = base_text.lower()
+            blocked_kw = next((kw for kw in keyword_blacklist if kw in base_lower), None)
+            if blocked_kw:
+                log.info(f"Source {source.name}: skipped post (blacklist keyword: '{blocked_kw}')")
+                continue
+
         # Определяем язык оригинала
         lang = _detect_language(base_text)
 
@@ -501,11 +559,11 @@ async def parse_source(
         # Кастомный промпт источника (если задан)
         custom_prompt = source.custom_prompt or None
 
-        ai_text = await rewrite_post(base_text, style=default_style, custom_prompt=custom_prompt)
+        ai_text = await rewrite_post(base_text, style=default_style, custom_prompt=custom_prompt, user_groq_key=user_groq_key)
 
         # Auto-summarize if rewritten post is still very long (>200 words)
         if ai_text and len(ai_text.split()) > 200 and default_style not in ("short", "summarize"):
-            summary = await summarize_post(ai_text)
+            summary = await summarize_post(ai_text, user_groq_key=user_groq_key)
             if summary and len(summary.split()) < len(ai_text.split()):
                 ai_text = summary
                 log.info(f"Source {source.name}: auto-summarized long post")
@@ -535,15 +593,11 @@ async def parse_source(
             first_channel = None
 
         if first_channel:
-            # Загружаем футер проекта
-            proj_result = await db_session.execute(
-                select(Project).where(Project.id == source.project_id)
-            )
-            proj = proj_result.scalar_one_or_none()
-            if proj and proj.channel_footers:
+            # Используем уже загруженный проект
+            if project and project.channel_footers:
                 try:
                     import json as _j2
-                    footers = _j2.loads(proj.channel_footers)
+                    footers = _j2.loads(project.channel_footers)
                     footer = footers.get(first_channel, "")
                 except Exception:
                     footer = ""
@@ -605,7 +659,21 @@ async def run_parser(session_factory: async_sessionmaker, bot=None, admin_ids: O
                 if not fresh_source:
                     continue
                 try:
-                    count = await parse_source(db_session, fresh_source, http_session)
+                    # Загружаем groq_api_key пользователя через Project
+                    user_groq_key: Optional[str] = None
+                    proj_result = await db_session.execute(
+                        select(Project).where(Project.id == fresh_source.project_id)
+                    )
+                    proj = proj_result.scalar_one_or_none()
+                    if proj:
+                        user_result = await db_session.execute(
+                            select(User).where(User.id == proj.user_id)
+                        )
+                        proj_user = user_result.scalar_one_or_none()
+                        if proj_user:
+                            user_groq_key = proj_user.groq_api_key or None
+
+                    count = await parse_source(db_session, fresh_source, http_session, user_groq_key=user_groq_key)
                     if count:
                         total_new += count
                     elif fresh_source.source_type == SourceType.RSS:

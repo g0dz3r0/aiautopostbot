@@ -12,6 +12,7 @@ PLAN_LIMITS: dict[SubscriptionPlan, dict] = {
     SubscriptionPlan.FREE: {
         "name": "Free",
         "price_monthly": Decimal("0"),
+        "price_lifetime": None,
         "max_channels": 0,
         "max_sources": 0,
         "max_posts_per_month": 0,
@@ -20,6 +21,7 @@ PLAN_LIMITS: dict[SubscriptionPlan, dict] = {
     SubscriptionPlan.STARTER: {
         "name": "Базовый",
         "price_monthly": Decimal("5"),
+        "price_lifetime": None,
         "max_channels": 1,
         "max_sources": 5,
         "max_posts_per_month": 100,
@@ -28,6 +30,7 @@ PLAN_LIMITS: dict[SubscriptionPlan, dict] = {
     SubscriptionPlan.PRO: {
         "name": "Про",
         "price_monthly": Decimal("15"),
+        "price_lifetime": None,
         "max_channels": 5,
         "max_sources": 20,
         "max_posts_per_month": 500,
@@ -36,6 +39,16 @@ PLAN_LIMITS: dict[SubscriptionPlan, dict] = {
     SubscriptionPlan.BUSINESS: {
         "name": "Безлимит",
         "price_monthly": Decimal("40"),
+        "price_lifetime": None,
+        "max_channels": 9999,
+        "max_sources": 9999,
+        "max_posts_per_month": 9999,
+        "max_posts_per_day_per_channel": 9999,
+    },
+    SubscriptionPlan.LIFETIME: {
+        "name": "Lifetime",
+        "price_monthly": Decimal("0"),
+        "price_lifetime": Decimal("150"),
         "max_channels": 9999,
         "max_sources": 9999,
         "max_posts_per_month": 9999,
@@ -50,7 +63,7 @@ class SubscriptionService:
         return PLAN_LIMITS[plan]
 
     def downgrade_if_expired(self, user: User) -> bool:
-        if user.subscription_plan == SubscriptionPlan.FREE:
+        if user.subscription_plan in (SubscriptionPlan.FREE, SubscriptionPlan.LIFETIME):
             return False
         if not user.subscription_expires_at:
             user.subscription_plan = SubscriptionPlan.FREE
@@ -64,11 +77,16 @@ class SubscriptionService:
         return False
 
     def check_subscription_expired(self, user: User) -> bool:
-        if user.subscription_plan == SubscriptionPlan.FREE:
+        if user.subscription_plan in (SubscriptionPlan.FREE, SubscriptionPlan.LIFETIME):
             return False
         if not user.subscription_expires_at:
             return True
         return user.subscription_expires_at < datetime.now(timezone.utc)
+
+    def activate_lifetime(self, user: User) -> None:
+        user.subscription_plan = SubscriptionPlan.LIFETIME
+        user.subscription_expires_at = None  # никогда не истекает
+        user.is_trial = False
 
     async def check_source_limit(self, session: AsyncSession, user: User, project_id: int) -> tuple[bool, str]:
         from app.db.models import UserRole
@@ -134,22 +152,29 @@ class SubscriptionService:
     def format_plan_card(self, user: User) -> str:
         self.downgrade_if_expired(user)
         limits = self.get_limits(user.subscription_plan)
-        if user.is_trial:
+        if user.subscription_plan == SubscriptionPlan.LIFETIME:
+            badge = " ♾️"
+            exp = "\n✨ <b>Навсегда</b>"
+        elif user.is_trial:
             days = self.days_left(user)
-            trial_badge = f" 🎁 <b>Пробный период</b>"
+            badge = " 🎁 <b>Пробный период</b>"
             exp = f"\n⏳ Осталось: <b>{days} дн.</b>" if days is not None else ""
         else:
-            trial_badge = ""
+            badge = ""
             exp = ""
             if user.subscription_expires_at and user.subscription_plan != SubscriptionPlan.FREE:
                 exp = f"\n📅 До: <b>{user.subscription_expires_at.strftime('%d.%m.%Y')}</b>"
+        max_posts = limits['max_posts_per_month']
+        posts_display = "∞" if max_posts >= 9999 else str(max_posts)
+        channels_display = "∞" if limits['max_channels'] >= 9999 else str(limits['max_channels'])
+        sources_display = "∞" if limits['max_sources'] >= 9999 else str(limits['max_sources'])
         return (
-            f"💳 <b>План: {limits['name']}</b>{trial_badge}{exp}\n\n"
+            f"💳 <b>План: {limits['name']}</b>{badge}{exp}\n\n"
             f"<b>Лимиты:</b>\n"
-            f"  📢 Каналов: {limits['max_channels']}\n"
-            f"  📡 Источников: {limits['max_sources']}\n"
-            f"  📝 Постов/мес: {limits['max_posts_per_month']}\n\n"
-            f"<b>Использовано постов:</b> {user.posts_used_this_month}/{limits['max_posts_per_month']}"
+            f"  📢 Каналов: {channels_display}\n"
+            f"  📡 Источников: {sources_display}\n"
+            f"  📝 Постов/мес: {posts_display}\n\n"
+            f"<b>Использовано постов:</b> {user.posts_used_this_month}/{posts_display}"
         )
 
 

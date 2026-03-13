@@ -18,12 +18,26 @@ class Settings(BaseSettings):
     # Twitter API v2
     twitter_bearer_token: str = ""
 
+    # Support
+    support_username: str = "your_support_username"
+
     # CryptoBot
     cryptobot_token: str = ""
     cryptobot_api_url: str = "https://pay.crypt.bot/api"
 
     # Platform fee charged on every order (%)
     platform_fee_rate: float = 5.0
+
+    # JWT secret — отдельный ключ, не bot_token
+    jwt_secret: str = ""
+
+    @property
+    def jwt_secret_key(self) -> str:
+        """Возвращает JWT секрет. Если не задан — генерирует из bot_token + соль."""
+        if self.jwt_secret:
+            return self.jwt_secret
+        import hashlib
+        return hashlib.sha256(f"jwt:{self.bot_token}:v2".encode()).hexdigest()
 
     class Config:
         env_file = ".env"
