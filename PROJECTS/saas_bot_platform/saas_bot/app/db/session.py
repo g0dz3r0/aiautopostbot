@@ -52,6 +52,7 @@ async def init_db() -> None:
             "ALTER TABLE \"user\" ADD COLUMN IF NOT EXISTS userbot_session TEXT",
             "ALTER TABLE \"user\" ADD COLUMN IF NOT EXISTS userbot_phone VARCHAR(20)",
             "ALTER TABLE \"user\" ADD COLUMN IF NOT EXISTS userbot_enabled BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE post_draft ADD COLUMN IF NOT EXISTS scheduled_for VARCHAR(10)",
         ]:
             await conn.execute(text(stmt))
 

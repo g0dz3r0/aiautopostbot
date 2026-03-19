@@ -61,9 +61,9 @@ def _should_publish_now(schedule_json: Optional[str], utc_offset: int = 3) -> bo
         for slot in slots:
             h, m = map(int, slot.split(":"))
             slot_minutes = h * 60 + m
-            # Окно 12 минут — чуть больше интервала планировщика (10 мин)
+            # Окно 7 минут — чуть больше интервала планировщика (5 мин)
             diff = (now_minutes - slot_minutes) % (24 * 60)
-            if diff < 12:
+            if diff < 7:
                 return True
         return False
     except Exception:
@@ -324,7 +324,13 @@ async def publish_pending(bot: Bot, session_factory: async_sessionmaker) -> int:
 
             # Проверяем расписание
             utc_offset = getattr(project, "schedule_utc_offset", 3)
-            if not _should_publish_now(project.post_schedule, utc_offset):
+            scheduled_for = getattr(fresh, "scheduled_for", None)
+            if scheduled_for:
+                # Пост привязан к конкретному слоту — проверяем только его
+                if not _should_publish_now(f'["{scheduled_for}"]', utc_offset):
+                    logger.debug(f"Draft {fresh.id}: skipped — waiting for slot {scheduled_for}")
+                    continue
+            elif not _should_publish_now(project.post_schedule, utc_offset):
                 logger.debug(f"Draft {fresh.id}: skipped — not in schedule window")
                 continue
 

@@ -20,15 +20,15 @@ def catalog_menu():
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(
-                text="👑 Verified VIP Jetton — 100 USDT",
+                text="👑 Verified VIP Jetton — от 100 USDT",
                 callback_data="product_verified_vip"
             )],
             [InlineKeyboardButton(
                 text="🔑 Верификация Jetton — 30 USDT",
                 callback_data="product_verification"
             )],
-            [InlineKeyboardButton(text="🛡 Гарант-сервис", callback_data="garant_service")],
             [InlineKeyboardButton(text="💸 Скупка аккаунтов", callback_data="buyback_jetton")],
+            [InlineKeyboardButton(text="🛡 Гарант-сервис", callback_data="garant_service")],
             [InlineKeyboardButton(text="← Назад", callback_data="back_to_main")]
         ]
     )

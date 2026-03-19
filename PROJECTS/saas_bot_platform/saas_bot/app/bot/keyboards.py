@@ -183,16 +183,15 @@ def kb_moderation(draft_id: int, has_media: bool = False, show_original: bool = 
     ])
 
 
-def kb_approve_timing(draft_id: int, next_slot: str, lang: str = "ru") -> InlineKeyboardMarkup:
-    """Keyboard shown when user approves a post with a schedule configured."""
+def kb_approve_timing(draft_id: int, slots: list, lang: str = "ru") -> InlineKeyboardMarkup:
+    """Keyboard shown when user approves a post with a schedule configured.
+    Shows each scheduled slot as a separate button + 'right now' button.
+    """
     from app.i18n import t
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=t("approve_btn_now", lang), callback_data=f"approve_now:{draft_id}")],
-        [InlineKeyboardButton(
-            text=t("approve_btn_scheduled", lang, slot=next_slot),
-            callback_data=f"approve_sched:{draft_id}",
-        )],
-    ])
+    rows = [[InlineKeyboardButton(text=t("approve_btn_now", lang), callback_data=f"approve_now:{draft_id}")]]
+    for slot in slots:
+        rows.append([InlineKeyboardButton(text=f"⏰ {slot}", callback_data=f"approve_slot:{draft_id}:{slot}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def kb_ai_styles(draft_id: int, lang: str = "ru") -> InlineKeyboardMarkup:

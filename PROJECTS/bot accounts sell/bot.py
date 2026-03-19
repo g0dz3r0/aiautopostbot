@@ -54,7 +54,53 @@ stats = {
 LOG_FILE = "payments.log"
 
 # ===== ХРАНЕНИЕ INVOICE =====
-INVOICES = {}  # invoice_id -> {product, amount, user}
+INVOICES = {}  # invoice_id -> {product, amount, user, created_at}
+
+# ===== КОНФИГ ТОВАРОВ (для авто-переоформления с промокодом) =====
+PRODUCT_CONFIG = {
+    "VERIFIED VIP ACCOUNT JETTON": {
+        "photo": lambda: JETTON_IMAGE,
+        "caption": (
+            "👑 <b>Verified VIP Account Jetton</b>\n"
+            "━━━━━━━━━━━━━━━\n"
+            "✅ VIP статус активирован\n"
+            "✅ Полная верификация аккаунта\n"
+            "✅ Повышенные лимиты\n"
+            "✅ Личный менеджер\n"
+            "✅ Бездепозитные бонусы 🎁\n"
+            "✅ Фри-спины на реальный баланс 🎰\n"
+            "━━━━━━━━━━━━━━━\n"
+            "⚡️ Доставка: 10–60 мин  •  🔒 Гарантия возврата\n\n"
+        ),
+    },
+    "JETTON VERIFICATION": {
+        "photo": lambda: JETTON_IMAGE,
+        "caption": (
+            "🔑 <b>Верификация Jetton</b>\n"
+            "━━━━━━━━━━━━━━━\n"
+            "✅ Полная верификация аккаунта\n"
+            "✅ Снятие всех ограничений\n"
+            "✅ Доступ ко всем функциям\n"
+            "✅ Повышение уровня доверия\n"
+            "━━━━━━━━━━━━━━━\n"
+            "⚡️ Доставка: 10–60 мин  •  🔒 Гарантия возврата\n\n"
+        ),
+    },
+    "1WIN VIP ACCOUNT": {
+        "photo": lambda: WIN_IMAGE,
+        "caption": (
+            "🎰 <b>1Win VIP аккаунт</b>\n"
+            "━━━━━━━━━━━━━━━\n"
+            "✅ VIP статус\n"
+            "✅ Повышенные лимиты ставок\n"
+            "✅ Эксклюзивные бонусы\n"
+            "✅ Ускоренный вывод средств\n"
+            "✅ Личный менеджер\n"
+            "━━━━━━━━━━━━━━━\n"
+            "⚡️ Доставка: 10–60 мин  •  🔒 Гарантия возврата\n\n"
+        ),
+    },
+}
 
 # ===== РАССЫЛКИ =====
 broadcast_manager = BroadcastManager()
@@ -340,32 +386,39 @@ async def handle_promocode_or_broadcast(message: Message):
         valid, msg, discount = promo_manager.check_promocode(code, user_id)
         
         if valid:
-            # Сохраняем промокод для этого пользователя
-            user_promocodes[user_id] = {
-                "code": code,
-                "discount": discount,
-                "invoice_id": invoice_id,
-                "waiting": False
-            }
-            
-            # Получаем данные инвойса
-            if invoice_id in INVOICES:
-                original_price = INVOICES[invoice_id]["amount"]
+            old_data = INVOICES.get(invoice_id)
+            if old_data and old_data["product"] in PRODUCT_CONFIG:
+                product_name = old_data["product"]
+                original_price = old_data["original_amount"]
                 new_price = promo_manager.calculate_discount(original_price, code)
-                saved = original_price - new_price
-                
-                await message.answer(
-                    f"{msg}\n\n"
-                    f"💰 <b>Было:</b> <s>{original_price} USDT</s>\n"
-                    f"💵 <b>Стало:</b> <b>{new_price} USDT</b>\n"
-                    f"🎉 <b>Экономия:</b> {saved} USDT\n\n"
-                    f"⚠️ <b>ВАЖНО:</b> Теперь создайте новый заказ с учетом скидки.\n"
-                    f"Вернитесь в каталог и выберите товар заново.",
-                    parse_mode="HTML"
-                )
-                
-                # Отмечаем промокод как использованный
+                saved = round(original_price - new_price, 2)
+
+                # Создаём новый инвойс сразу с применённой скидкой
+                new_invoice_id, pay_url = await create_invoice_usdt(new_price, product_name)
+                INVOICES[new_invoice_id] = {
+                    "product": product_name,
+                    "amount": new_price,
+                    "original_amount": original_price,
+                    "promocode": code,
+                    "user": message.from_user,
+                    "created_at": time.time(),
+                }
+                INVOICES.pop(invoice_id, None)
                 promo_manager.use_promocode(code, user_id)
+                del user_promocodes[user_id]
+
+                cfg = PRODUCT_CONFIG[product_name]
+                promo_line = (
+                    f"\n🎟 <b>Промокод:</b> <code>{code}</code>\n"
+                    f"💰 <s>{original_price} USDT</s> → <b>{new_price} USDT</b>\n"
+                    f"🎉 Экономия: {saved} USDT"
+                )
+                await message.answer_photo(
+                    photo=FSInputFile(cfg["photo"]()),
+                    caption=cfg["caption"] + f"💵 <b>Цена: <code>{new_price} USDT</code></b>" + promo_line,
+                    reply_markup=pay_kb(pay_url, new_invoice_id),
+                    parse_mode="HTML",
+                )
             else:
                 await message.answer(msg, parse_mode="HTML")
         else:
@@ -462,6 +515,7 @@ async def product_verified(call: CallbackQuery):
         "original_amount": original_price,
         "promocode": promo_code,
         "user": call.from_user,
+        "created_at": time.time(),
     }
 
     log_payment("CREATED", call.from_user, "VERIFIED VIP ACCOUNT JETTON", final_price, invoice_id)
@@ -519,6 +573,7 @@ async def product_verification(call: CallbackQuery):
         "original_amount": original_price,
         "promocode": promo_code,
         "user": call.from_user,
+        "created_at": time.time(),
     }
 
     log_payment("CREATED", call.from_user, "JETTON VERIFICATION", final_price, invoice_id)
@@ -573,6 +628,7 @@ async def product_1win(call: CallbackQuery):
         "original_amount": original_price,
         "promocode": promo_code,
         "user": call.from_user,
+        "created_at": time.time(),
     }
 
     log_payment("CREATED", call.from_user, "1WIN VIP ACCOUNT", final_price, invoice_id)
@@ -655,23 +711,21 @@ async def buyback_jetton(call: CallbackQuery):
     await call.answer()
     await send_clean_text(
         call,
-        "💰 <b>Скупка аккаунтов Jetton</b>\n\n"
-        "💎 <b>Мы покупаем:</b>\n"
-        "  • VIP аккаунты Jetton\n"
-        "  • Верифицированные аккаунты\n"
-        "  • Аккаунты с историей игр\n"
-        "  • Аккаунты любого уровня\n\n"
-        "💵 <b>Условия выкупа:</b>\n"
-        "  • Быстрая оценка аккаунта\n"
-        "  • Честная рыночная цена\n"
-        "  • Мгновенная оплата в USDT\n"
-        "  • Конфиденциальность сделки\n"
-        "  • Безопасная передача\n\n"
-        "📋 <b>Что нужно для продажи:</b>\n"
-        "  1. Скриншоты аккаунта\n"
-        "  2. Информация об уровне/VIP статусе\n\n"
-        "⚡️ <b>Оценка и выкуп в течение 30 минут!</b>\n\n"
-        "💬 Для оценки аккаунта свяжитесь с нами:",
+        "💸 <b>Скупка аккаунтов Jetton</b>\n"
+        "━━━━━━━━━━━━━━━\n\n"
+        "💎 Покупаем:\n"
+        "  👑 VIP аккаунты Jetton\n"
+        "  ✅ Верифицированные аккаунты\n"
+        "  📊 Аккаунты с историей игр\n"
+        "  🔓 Аккаунты любого уровня\n\n"
+        "💵 Условия:\n"
+        "  ⚡️ Оценка за 30 минут\n"
+        "  📈 Честная рыночная цена\n"
+        "  💳 Моментальная выплата в USDT\n"
+        "  🔒 Полная конфиденциальность\n\n"
+        "━━━━━━━━━━━━━━━\n"
+        "📋 Для оценки подготовьте скриншоты и информацию об уровне/VIP статусе.\n\n"
+        "💬 Напишите нам 👇",
         reply_markup=contact_kb
     )
 
@@ -695,30 +749,21 @@ async def buyback_under100(call: CallbackQuery):
     await call.answer()
     await send_clean_text(
         call,
-        "💎 <b>Аккаунты на скуп до 100$</b>\n\n"
-        "🎮 <b>Покупаем аккаунты различных платформ:</b>\n"
-        "  • Игровые аккаунты (Steam, Epic, Origin)\n"
-        "  • Социальные сети (Instagram, TikTok, YouTube)\n"
-        "  • Криптовалютные биржи\n"
-        "  • Букмекерские конторы\n"
-        "  • Платежные системы\n"
-        "  • Другие сервисы\n\n"
-        "💰 <b>Ценовой диапазон:</b> до 100 USDT\n\n"
-        "✅ <b>Требования к аккаунтам:</b>\n"
-        "  • Действующий аккаунт\n"
+        "💎 <b>Скупка аккаунтов до 100 USDT</b>\n"
+        "━━━━━━━━━━━━━━━\n\n"
+        "🎮 Покупаем:\n"
+        "  🕹 Steam, Epic, Origin\n"
+        "  📱 Instagram, TikTok, YouTube\n"
+        "  💱 Криптобиржи\n"
+        "  🎰 Букмекеры\n"
+        "  💳 Платёжные системы\n\n"
+        "✅ Требования:\n"
+        "  • Действующий аккаунт без блокировок\n"
         "  • Полный доступ\n"
-        "  • Отсутствие блокировок\n"
         "  • Желательно с историей\n\n"
-        "💵 <b>Наши преимущества:</b>\n"
-        "  • Быстрая оценка (15-30 минут)\n"
-        "  • Честная цена по рынку\n"
-        "  • Оплата сразу после проверки\n"
-        "  • Полная конфиденциальность\n\n"
-        "📋 <b>Для оценки подготовьте:</b>\n"
-        "  • Скриншоты аккаунта\n"
-        "  • Описание (уровень, баланс, статус)\n"
-        "  • Информацию о привязках\n\n"
-        "💬 Свяжитесь с нами для оценки:",
+        "━━━━━━━━━━━━━━━\n"
+        "⚡️ Оценка 15–30 мин  •  💳 Оплата сразу\n\n"
+        "💬 Напишите нам 👇",
         reply_markup=contact_kb
     )
 
@@ -775,11 +820,13 @@ async def check_payment(call: CallbackQuery):
                 except Exception as e:
                     print(f"Ошибка отправки админу {admin_id}: {e}")
 
+        INVOICES.pop(invoice_id, None)
         await call.answer("✅ Оплата подтверждена!", show_alert=True)
 
     elif status == "active":
         await call.answer("⏳ Оплата ещё не поступила. Проверьте позже.", show_alert=True)
     elif status == "expired":
+        INVOICES.pop(invoice_id, None)
         await call.answer("⌛️ Срок действия счёта истёк. Создайте новый заказ.", show_alert=True)
     else:
         await call.answer("❌ Не удалось проверить статус оплаты. Попробуйте позже.", show_alert=True)
@@ -1178,6 +1225,18 @@ async def toggle_promo_command(message: Message):
         await message.answer(f"❌ Промокод <code>{code}</code> не найден", parse_mode="HTML")
 
 
+async def cleanup_invoices():
+    """Раз в час удаляет инвойсы старше 2 часов."""
+    while True:
+        await asyncio.sleep(3600)
+        cutoff = time.time() - 7200
+        expired = [iid for iid, d in list(INVOICES.items()) if d.get("created_at", 0) < cutoff]
+        for iid in expired:
+            INVOICES.pop(iid, None)
+        if expired:
+            print(f"[cleanup] Удалено {len(expired)} старых инвойсов")
+
+
 # ===== RUN =====
 async def main():
     print("=" * 50)
@@ -1186,6 +1245,7 @@ async def main():
     print(f"📅 Время запуска: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"🤖 Админы: {ADMINS}")
     print("=" * 50)
+    asyncio.create_task(cleanup_invoices())
     await dp.start_polling(bot)
 
 

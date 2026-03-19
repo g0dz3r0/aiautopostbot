@@ -57,7 +57,7 @@ async def get_current_user(
 # ──────────────────────────────────────────────────────────────────────────────
 
 @router.post("/auth/telegram")
-async def auth_telegram(request: Request, response: Response):
+async def auth_telegram(request: Request, response: Response, session: AsyncSession = Depends(get_db)):
     ip = request.client.host if request.client else "unknown"
     _check_rate_limit(ip)
     data = await request.json()
@@ -65,15 +65,32 @@ async def auth_telegram(request: Request, response: Response):
     if not verify_telegram_auth(data_copy):
         raise HTTPException(status_code=403, detail="Invalid Telegram auth")
     telegram_id = int(data["id"])
+
+    result = await session.execute(select(User).where(User.telegram_id == telegram_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=403, detail="not_registered")
+
     token = create_token(telegram_id)
     response.set_cookie(
         "auth_token", token,
         httponly=True,
         max_age=24 * 3600,
         samesite="strict",
-        secure=False,  # поставь True если используешь HTTPS
+        secure=False,
     )
-    return {"ok": True}
+    limits = PLAN_LIMITS[user.subscription_plan]
+    return {
+        "ok": True,
+        "token": token,
+        "user": {
+            "telegram_id": user.telegram_id,
+            "username": user.username,
+            "first_name": user.full_name,
+            "plan": user.subscription_plan.value,
+            "plan_name": limits["name"],
+        },
+    }
 
 
 @router.post("/auth/logout")

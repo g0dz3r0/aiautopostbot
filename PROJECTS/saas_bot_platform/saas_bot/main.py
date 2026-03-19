@@ -22,7 +22,7 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-PARSE_INTERVAL = 10 * 60  # 10 минут
+PARSE_INTERVAL = 5 * 60  # 5 минут
 
 
 async def notify_expiring_subscriptions(bot: Bot):

@@ -284,6 +284,7 @@ class PostDraft(Base):
     published_message_id : Mapped[Optional[int]]  = mapped_column(BigInteger, nullable=True)   # message_id в канале
     published_at     : Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     source_post_id   : Mapped[Optional[str]]  = mapped_column(String(255), nullable=True, index=True)  # уникальный ID поста из источника (напр. channel/12345)
+    scheduled_for    : Mapped[Optional[str]]  = mapped_column(String(10), nullable=True)  # конкретный слот HH:MM выбранный пользователем
     created_at       : Mapped[datetime]       = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     project : Mapped["Project"] = relationship("Project", back_populates="posts")

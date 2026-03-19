@@ -48,7 +48,12 @@ def decode_token(token: str) -> Optional[int]:
 
 
 async def get_current_telegram_id(request: Request) -> int:
+    # Support both cookie and Authorization: Bearer <token>
     token = request.cookies.get("auth_token")
+    if not token:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header[7:]
     if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
     telegram_id = decode_token(token)

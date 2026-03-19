@@ -1164,7 +1164,7 @@ def _build_post_display(draft: "PostDraft", sources_map: dict) -> str:  # type: 
     header_parts = []
     src = sources_map.get(draft.source_id) if draft.source_id else None
     if src:
-        header_parts.append(f"📡 <b>{src.name}</b>")
+        header_parts.append(f"📡 <b>{_html.escape(src.name)}</b>")
         tch = _get_source_channels(src)
         if tch:
             header_parts.append(f"➡️ {', '.join(tch)}")
@@ -1176,15 +1176,15 @@ def _build_post_display(draft: "PostDraft", sources_map: dict) -> str:  # type: 
     orig_clean = _strip_footer_text(orig_text) if orig_text else ""
 
     if ai_clean and orig_clean and ai_clean != orig_clean:
-        orig_preview = orig_clean[:400] + ("..." if len(orig_clean) > 400 else "")
-        ai_preview = ai_clean[:1500] + ("..." if len(ai_clean) > 1500 else "")
+        orig_preview = _html.escape(orig_clean[:400]) + ("..." if len(orig_clean) > 400 else "")
+        ai_preview = _html.escape(ai_clean[:1500]) + ("..." if len(ai_clean) > 1500 else "")
         display_text = (
             f"{header}"
             f"📄 <b>Оригинал:</b>\n<i>{orig_preview}</i>\n\n"
             f"🤖 <b>AI версия:</b>\n{ai_preview}"
         )
     else:
-        display_text = header + (ai_clean or orig_clean)[:3000]
+        display_text = header + _html.escape((ai_clean or orig_clean)[:3000])
 
     # Бейдж: есть фото из источника, но пользователь ещё не добавил custom_media
     if draft.media_url and not draft.custom_media:
@@ -1370,14 +1370,17 @@ async def cb_approve(callback: CallbackQuery, session: AsyncSession, user: User,
         await callback.answer(t("post_not_found", get_lang(user)), show_alert=True)
         return
 
-    # If project has a schedule — ask the user when to publish
+    # If project has a schedule — ask the user which slot to use
     if project.post_schedule:
-        next_slot = _next_slot(project.post_schedule, getattr(project, "schedule_utc_offset", 3)) or "—"
+        try:
+            slots = json.loads(project.post_schedule)
+        except Exception:
+            slots = []
         lang = get_lang(user)
         await callback.answer()
         await callback.message.answer(
             t("approve_choose_time", lang),
-            reply_markup=kb_approve_timing(draft_id, next_slot, lang),
+            reply_markup=kb_approve_timing(draft_id, slots, lang),
         )
         return
 
@@ -1460,6 +1463,37 @@ async def cb_approve_scheduled(callback: CallbackQuery, session: AsyncSession, u
     next_slot = _next_slot(project.post_schedule, getattr(project, "schedule_utc_offset", 3)) if project.post_schedule else None
     slot_str = next_slot or "—"
     await _safe_edit(callback.message, t("approve_queued", lang, slot=slot_str))
+    await callback.answer(t("approve_queued_answer", lang))
+
+
+@router.callback_query(F.data.startswith("approve_slot:"))
+async def cb_approve_slot(callback: CallbackQuery, session: AsyncSession, user: User, project: Project):
+    """User chose a specific time slot to publish the post."""
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    parts = callback.data.split(":", 2)  # ["approve_slot", "42", "10:00"]
+    draft_id = int(parts[1])
+    slot = parts[2]  # "HH:MM"
+    can, msg = await subscription_service.check_post_limit(user)
+    if not can:
+        await callback.answer(msg, show_alert=True)
+        return
+    result = await session.execute(
+        select(PostDraft).where(PostDraft.id == draft_id, PostDraft.project_id == project.id)
+    )
+    draft = result.scalar_one_or_none()
+    if not draft:
+        await callback.answer(t("post_not_found", get_lang(user)), show_alert=True)
+        return
+
+    draft.status = PostStatus.APPROVED
+    draft.approved_by = user.telegram_id
+    draft.scheduled_for = slot
+    await subscription_service.increment_post_usage(user)
+    await session.commit()
+
+    lang = get_lang(user)
+    await _safe_edit(callback.message, t("approve_queued", lang, slot=slot))
     await callback.answer(t("approve_queued_answer", lang))
 
 

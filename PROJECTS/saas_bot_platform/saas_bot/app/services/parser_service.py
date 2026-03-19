@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import aiohttp
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString, Tag
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -23,6 +23,55 @@ def _channel_to_url(source_url: str) -> str:
     url = url.replace("https://t.me/", "").replace("http://t.me/", "").replace("@", "")
     channel = url.split("/")[0]
     return f"https://t.me/s/{channel}"
+
+
+def _html_to_tg(element) -> str:
+    """Convert a BeautifulSoup element to Telegram HTML string.
+    Preserves <b>, <i>, <s>, <u>, <code>, <pre>, <blockquote>, <a href>.
+    Converts <br> to newlines. Strips unknown tags but keeps their text.
+    """
+    parts = []
+    for child in element.children:
+        if isinstance(child, NavigableString):
+            parts.append(str(child))
+        elif isinstance(child, Tag):
+            tag = child.name
+            if tag == "br":
+                parts.append("\n")
+            elif tag in ("b", "strong"):
+                inner = _html_to_tg(child)
+                parts.append(f"<b>{inner}</b>" if inner.strip() else inner)
+            elif tag in ("i", "em"):
+                inner = _html_to_tg(child)
+                parts.append(f"<i>{inner}</i>" if inner.strip() else inner)
+            elif tag == "s":
+                inner = _html_to_tg(child)
+                parts.append(f"<s>{inner}</s>" if inner.strip() else inner)
+            elif tag == "u":
+                inner = _html_to_tg(child)
+                parts.append(f"<u>{inner}</u>" if inner.strip() else inner)
+            elif tag == "code":
+                inner = _html_to_tg(child)
+                parts.append(f"<code>{inner}</code>" if inner.strip() else inner)
+            elif tag == "pre":
+                inner = _html_to_tg(child)
+                parts.append(f"<pre>{inner}</pre>" if inner.strip() else inner)
+            elif tag == "blockquote":
+                inner = _html_to_tg(child)
+                parts.append(f"<blockquote>{inner}</blockquote>" if inner.strip() else inner)
+            elif tag == "tg-spoiler":
+                inner = _html_to_tg(child)
+                parts.append(f"<tg-spoiler>{inner}</tg-spoiler>" if inner.strip() else inner)
+            elif tag == "a":
+                href = child.get("href", "")
+                inner = _html_to_tg(child)
+                if href and inner.strip():
+                    parts.append(f'<a href="{href}">{inner}</a>')
+                else:
+                    parts.append(inner)
+            else:
+                parts.append(_html_to_tg(child))
+    return "".join(parts)
 
 
 def _is_safe_url(url: str) -> bool:
@@ -56,13 +105,19 @@ def _is_safe_url(url: str) -> bool:
 
 
 
+def _strip_html(text: str) -> str:
+    """Strip HTML tags for hashing/comparison purposes."""
+    return BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
+
+
 def _text_hash(text: str) -> str:
-    return hashlib.md5(text.encode()).hexdigest()
+    return hashlib.md5(_strip_html(text).encode()).hexdigest()
 
 
 def _normalized_hash(text: str) -> str:
     """Hash of normalized text for fuzzy cross-source dedup (strips punctuation, lowercases)."""
-    norm = re.sub(r"[^\w\s]", " ", text.lower())
+    plain = _strip_html(text)
+    norm = re.sub(r"[^\w\s]", " ", plain.lower())
     norm = re.sub(r"\s+", " ", norm).strip()
     # Use first 300 chars to avoid false positives on very long posts with shared intros
     return hashlib.md5(norm[:300].encode()).hexdigest()
@@ -191,17 +246,22 @@ def clean_post(text: str, source_name: str = "", footer_template: str = "") -> s
             cleaned_lines.append("")
             continue
 
-        low = stripped.lower()
+        # Strip HTML tags for keyword matching so tags don't interfere
+        plain = BeautifulSoup(stripped, "html.parser").get_text(" ", strip=True)
+        low = plain.lower()
         is_ad = False
 
         # Строка — только @mention
         if re.fullmatch(r"@\w+", stripped):
             is_ad = True
-        # Строка — только ссылка
-        elif re.fullmatch(r"https?://\S+", stripped):
+        # Строка — только ссылка (кроме t.me/nft/ — их сохраняем)
+        elif re.fullmatch(r"https?://\S+", stripped) and "t.me/nft/" not in stripped:
             is_ad = True
-        # Строка — только t.me ссылка
-        elif re.fullmatch(r"t\.me/\S+", stripped):
+        # Строка — только t.me ссылка (кроме t.me/nft/)
+        elif re.fullmatch(r"t\.me/\S+", stripped) and "t.me/nft/" not in stripped:
+            is_ad = True
+        # Строка состоит только из HTML-ссылок на t.me (новый формат после _html_to_tg)
+        elif re.fullmatch(r'(?:\s*<a\s[^>]*href=["\']https?://t\.me/(?!nft/)[^"\']*["\'][^>]*>.*?</a>\s*[|•\-–—]?\s*)+', stripped, re.DOTALL) and "t.me/nft/" not in stripped:
             is_ad = True
         # Строка — «— @channel» или «• @channel»
         elif re.match(r"^[•\-–—]\s*@\w+", stripped):
@@ -231,9 +291,11 @@ def clean_post(text: str, source_name: str = "", footer_template: str = "") -> s
         if is_ad:
             continue
 
-        # Убираем inline t.me ссылки и @mentions внутри строки
-        cleaned = re.sub(r"\s*https?://t\.me/\S+", "", line)
-        cleaned = re.sub(r"\s*t\.me/\S+", "", cleaned)
+        # Убираем inline t.me ссылки и @mentions внутри строки (t.me/nft/ не трогаем)
+        cleaned = re.sub(r"\s*https?://t\.me/(?!nft/)\S+", "", line)
+        cleaned = re.sub(r"\s*t\.me/(?!nft/)\S+", "", cleaned)
+        # Убираем HTML-ссылки на t.me (формат <a href="https://t.me/...">text</a>)
+        cleaned = re.sub(r'\s*<a\s[^>]*href=["\']https?://t\.me/(?!nft/)[^"\']*["\'][^>]*>.*?</a>', "", cleaned, flags=re.DOTALL)
         cleaned = re.sub(r"\s+@\w+\s*$", "", cleaned)   # @mention в конце
         cleaned = re.sub(r"^\s*@\w+\s+", "", cleaned)   # @mention в начале
         cleaned = _URL_SHORTENERS.sub("", cleaned)       # убираем URL-сокращатели
@@ -277,6 +339,13 @@ def clean_post(text: str, source_name: str = "", footer_template: str = "") -> s
         "", result
     )
     result = re.sub(r"\n{3,}", "\n\n", result)
+
+    # Финальная зачистка: убираем любые оставшиеся <a> ссылки на t.me и tg:// (футер канала-источника)
+    result = re.sub(r'\s*<a\s[^>]*href=["\']https?://t\.me/(?!nft/)[^"\']*["\'][^>]*>.*?</a>', '', result, flags=re.DOTALL)
+    result = re.sub(r'\s*<a\s[^>]*href=["\']tg://[^"\']*["\'][^>]*>.*?</a>', '', result, flags=re.DOTALL)
+    # Убираем строки, ставшие пустыми после зачистки
+    result = "\n".join(line for line in result.split("\n") if line.strip())
+    result = re.sub(r"\n{3,}", "\n\n", result).strip()
 
     # Футер
     if footer_template:
@@ -409,11 +478,15 @@ async def fetch_channel_posts(session: aiohttp.ClientSession, source_url: str, l
         if not text_div:
             continue
 
-        for br in text_div.find_all("br"):
-            br.replace_with(" ")
+        # Remove reply preview — it's the OLD post being replied to, not the new content
+        for reply_el in text_div.find_all(class_="tgme_widget_message_reply"):
+            reply_el.decompose()
 
-        text = text_div.get_text(" ", strip=True)
+        # Extract text preserving Telegram HTML formatting (bold, italic, blockquote, etc.)
+        text = _html_to_tg(text_div)
+        # Normalize whitespace while keeping intentional newlines
         text = re.sub(r" {2,}", " ", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
         text = text.strip()
 
         if not text or len(text) < 20:
@@ -549,13 +622,12 @@ async def parse_source(
 
         base_text = post["text"]
 
-        # Проверяем черный список пользовательских ключевых слов
+        # Удаляем слова из черного списка из текста поста
         if keyword_blacklist:
-            base_lower = base_text.lower()
-            blocked_kw = next((kw for kw in keyword_blacklist if kw in base_lower), None)
-            if blocked_kw:
-                log.info(f"Source {source.name}: skipped post (blacklist keyword: '{blocked_kw}')")
-                continue
+            import re as _re
+            for kw in keyword_blacklist:
+                base_text = _re.sub(_re.escape(kw), "", base_text, flags=_re.IGNORECASE)
+            base_text = _re.sub(r"[ \t]{2,}", " ", base_text).strip()
 
         # Определяем язык оригинала
         lang = _detect_language(base_text)
