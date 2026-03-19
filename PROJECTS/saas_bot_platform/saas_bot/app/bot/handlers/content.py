@@ -649,14 +649,8 @@ async def cb_edit_footer(callback: CallbackQuery, state: FSMContext, project: Pr
     current_text = f"\n\n<b>Текущий футер:</b>\n{_html.escape(current)}" if current else ""
     await callback.message.answer(
         f"✏️ <b>Футер для {_html.escape(ch)}</b>{current_text}\n\n"
-        f"Просто напиши текст который будет в конце каждого поста.\n\n"
+        f"Напиши любой текст — он будет добавляться в конце каждого поста.\n\n"
         f"<b>Переменная</b> <code>{{source}}</code> — заменяется на название источника.\n\n"
-        f"<b>Чтобы сделать кликабельную ссылку:</b>\n"
-        f"<code>&lt;a href=\"https://t.me/ТУТ_ЮЗЕРНЕЙМ\"&gt;ТУТ ТЕКСТ&lt;/a&gt;</code>\n\n"
-        f"<b>Готовый пример (скопируй и замени на свои ссылки):</b>\n"
-        f"<code>⭐️ &lt;a href=\"https://t.me/ТОЙ_БОТ\"&gt;Купить звезды&lt;/a&gt; | "
-        f"💬 &lt;a href=\"https://t.me/ТОЙ_ЧАТ\"&gt;Чат&lt;/a&gt;\n"
-        f"📌 Источник: {{source}}</code>\n\n"
         f"Отправь <code>сброс</code> — вернёт стандартный футер.\n"
         f"/cancel — отмена.",
         parse_mode="HTML",
