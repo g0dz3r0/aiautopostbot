@@ -1170,15 +1170,15 @@ def _build_post_display(draft: "PostDraft", sources_map: dict) -> str:  # type: 
     orig_clean = _strip_footer_text(orig_text) if orig_text else ""
 
     if ai_clean and orig_clean and ai_clean != orig_clean:
-        orig_preview = _html.escape(orig_clean[:400]) + ("..." if len(orig_clean) > 400 else "")
-        ai_preview = _html.escape(ai_clean[:1500]) + ("..." if len(ai_clean) > 1500 else "")
+        orig_preview = orig_clean[:400] + ("..." if len(orig_clean) > 400 else "")
+        ai_preview = ai_clean[:1500] + ("..." if len(ai_clean) > 1500 else "")
         display_text = (
             f"{header}"
-            f"📄 <b>Оригинал:</b>\n<i>{orig_preview}</i>\n\n"
+            f"📄 <b>Оригинал:</b>\n{orig_preview}\n\n"
             f"🤖 <b>AI версия:</b>\n{ai_preview}"
         )
     else:
-        display_text = header + _html.escape((ai_clean or orig_clean)[:3000])
+        display_text = header + (ai_clean or orig_clean)[:3000]
 
     # Бейдж: есть фото из источника, но пользователь ещё не добавил custom_media
     if draft.media_url and not draft.custom_media:
