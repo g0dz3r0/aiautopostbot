@@ -1213,6 +1213,10 @@ def _build_post_display(draft: "PostDraft", sources_map: dict) -> str:  # type: 
     if draft.media_url and not draft.custom_media:
         display_text += "\n\n🖼 <i>Есть фото из источника</i>"
 
+    # Strip malformed <a> tags (no href) — Telegram rejects them with parse error
+    import re as _re_fix
+    display_text = _re_fix.sub(r'<a(?!\s+href=)[^>]*>(.*?)</a>', r'\1', display_text, flags=_re_fix.DOTALL)
+
     return display_text
 
 
@@ -1302,7 +1306,12 @@ async def _show_queue_page(
                     photo=draft.custom_media, caption=display_text[:1024], reply_markup=kb
                 )
             except Exception:
-                await message.answer(display_text, reply_markup=kb)
+                try:
+                    await message.answer(display_text, reply_markup=kb)
+                except Exception:
+                    from bs4 import BeautifulSoup as _BS2
+                    plain = _BS2(display_text, "html.parser").get_text("\n", strip=True)
+                    await message.answer(plain[:4096], reply_markup=kb)
         else:
             try:
                 await message.answer(display_text, reply_markup=kb)
