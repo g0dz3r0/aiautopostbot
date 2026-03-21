@@ -1161,6 +1161,13 @@ def _strip_footer_text(text: str) -> str:
     return text.strip()
 
 
+def _normalize_display_text(text: str) -> str:
+    """Нормализует текст для отображения: одиночные \n → пробел, двойные сохраняем."""
+    import re as _re2
+    t = _re2.sub(r"(?<!\n)\n(?!\n)(?![\n•\-–—✅❌⚡🔥📌⭐])", " ", text)
+    return _re2.sub(r" {2,}", " ", t)
+
+
 def _build_post_display(draft: "PostDraft", sources_map: dict) -> str:  # type: ignore[name-defined]
     """Формирует текст поста для отображения в очереди."""
     ai_text = draft.rewritten_text or ""
@@ -1177,8 +1184,8 @@ def _build_post_display(draft: "PostDraft", sources_map: dict) -> str:  # type: 
             header_parts.append("➡️ все каналы")
     header = "  ".join(header_parts) + "\n\n" if header_parts else ""
 
-    ai_clean = _strip_footer_text(ai_text) if ai_text else ""
-    orig_clean = _strip_footer_text(orig_text) if orig_text else ""
+    ai_clean = _normalize_display_text(_strip_footer_text(ai_text)) if ai_text else ""
+    orig_clean = _normalize_display_text(_strip_footer_text(orig_text)) if orig_text else ""
 
     if ai_clean and orig_clean and ai_clean != orig_clean:
         orig_preview = orig_clean[:400] + ("..." if len(orig_clean) > 400 else "")

@@ -301,6 +301,13 @@ def clean_post(text: str, source_name: str = "", footer_template: str = "") -> s
         cleaned = re.sub(r"\s+@\w+\s*$", "", cleaned)   # @mention в конце
         cleaned = re.sub(r"^\s*@\w+\s+", "", cleaned)   # @mention в начале
         cleaned = _URL_SHORTENERS.sub("", cleaned)       # убираем URL-сокращатели
+        # Если после удаления ссылок остался "мусор" (разделители/эмодзи/короткие слова) — пропускаем
+        remnant = cleaned.strip()
+        if remnant:
+            # Убираем разделители, эмодзи и пробелы для подсчёта реального текста
+            remnant_text = re.sub(r'[|•\-–—💬🤖⭐📌🎁❤️🥈🥇🥉✨🔗\s]+', '', remnant)
+            if len(remnant_text) < 4:
+                continue
 
         # Sentence-level filtering: убираем рекламные предложения внутри строки
         cleaned_stripped = cleaned.strip()
@@ -624,6 +631,11 @@ async def parse_source(
 
         base_text = post["text"]
 
+        # Нормализуем одиночные переносы строк в пробелы (word-by-word reveal → нормальный текст)
+        # Сохраняем двойные \n (разделители абзацев) и строки-списки (•, -, ✅ и т.д.)
+        base_text = re.sub(r"(?<!\n)\n(?!\n)(?![\n•\-–—✅❌⚡🔥📌⭐])", " ", base_text)
+        base_text = re.sub(r" {2,}", " ", base_text).strip()
+
         # Удаляем слова из черного списка из текста поста
         if keyword_blacklist:
             import re as _re
@@ -707,7 +719,7 @@ async def parse_source(
         draft = PostDraft(
             project_id=source.project_id,
             source_id=source.id,
-            original_text=post["text"],
+            original_text=base_text,
             rewritten_text=final_text,
             media_url=post.get("media_url"),
             media_type=post.get("media_type"),
