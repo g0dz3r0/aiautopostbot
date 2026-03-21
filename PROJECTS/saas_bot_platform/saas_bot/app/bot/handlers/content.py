@@ -1162,10 +1162,21 @@ def _strip_footer_text(text: str) -> str:
 
 
 def _normalize_display_text(text: str) -> str:
-    """Нормализует текст для отображения: одиночные \n → пробел, двойные сохраняем."""
+    """Нормализует текст для отображения: убирает vote-блоки и лишние переносы."""
     import re as _re2
-    t = _re2.sub(r"(?<!\n)\n(?!\n)(?![\n•\-–—✅❌⚡🔥📌⭐])", " ", text)
-    return _re2.sub(r" {2,}", " ", t)
+    # Remove multi-line vote blocks: emoji-only line + "- option" line
+    t = _re2.sub(
+        r'(?m)^[ \t]*(?:[\U0001F000-\U0001FFFF\U0001F900-\U0001F9FF\U0001FA00-\U0001FAFF\u2600-\u27BF\u2300-\u23FF]|\u2764\uFE0F?)[ \t]*\n[ \t]*[-\u2013\u2014]\s*[^\n]*\n?',
+        '', text
+    )
+    # Remove same-line vote options: emoji - option
+    t = _re2.sub(
+        r'(?m)^(?:[\U0001F000-\U0001FFFF]|[\u2600-\u27BF]|[\u2300-\u23FF]|\u2764\uFE0F?)\s*[-\u2013\u2014]\s*.{1,80}$\n?',
+        '', t
+    )
+    # Normalize single \n → space (preserve \n\n paragraph breaks)
+    t = _re2.sub(r"(?<!\n)\n(?!\n)", " ", t)
+    return _re2.sub(r" {2,}", " ", t).strip()
 
 
 def _build_post_display(draft: "PostDraft", sources_map: dict) -> str:  # type: ignore[name-defined]
@@ -1840,7 +1851,19 @@ async def cb_preview(callback: CallbackQuery, session: AsyncSession, project: Pr
         channel_footer = footers[first_channel].replace("{source}", source_name)
         text = sanitize_html(f"{base_clean}\n\n{channel_footer}")
     else:
-        text = sanitize_html(text)
+        # Strip old/leaked footer (source channel remnants + our stored footer),
+        # then rebuild a clean HTML footer with clickable links
+        base = _strip_footer_text(text).strip()
+        _footer = (
+            '\u2b50\ufe0f <a href="https://t.me/example_bot">Купить звёзды</a> | '
+            '\U0001f4ac <a href="https://t.me/+XX3DnodYZp85YzEy">Чат</a>'
+        )
+        if draft.source_id:
+            _fsrc = await session.get(Source, draft.source_id)
+            _fsrc_name = _fsrc.name if _fsrc else ""
+            if _fsrc_name:
+                _footer += f"\n\U0001f4cc Источник: {_fsrc_name}"
+        text = sanitize_html(f"{base}\n\n{_footer}")
 
     # Watermark канала
     channel_watermarks: dict = {}

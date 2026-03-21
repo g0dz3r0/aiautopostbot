@@ -308,6 +308,14 @@ def clean_post(text: str, source_name: str = "", footer_template: str = "") -> s
             remnant_text = re.sub(r'[|•\-–—💬🤖⭐📌🎁❤️🥈🥇🥉✨🔗\s]+', '', remnant)
             if len(remnant_text) < 4:
                 continue
+            # Pipe-separated footer lines (e.g. "⭐ Купить | 💬 Чат | 🤖 Бот") — canal footer remnants
+            if '|' in remnant:
+                pipe_parts = [p.strip() for p in remnant.split('|')]
+                if len(pipe_parts) >= 2 and all(
+                    len(re.sub(r'[\U0001F300-\U0001FAFF\u2600-\u27BF\s]+', '', p)) < 25
+                    for p in pipe_parts
+                ):
+                    continue
 
         # Sentence-level filtering: убираем рекламные предложения внутри строки
         cleaned_stripped = cleaned.strip()
@@ -342,7 +350,12 @@ def clean_post(text: str, source_name: str = "", footer_template: str = "") -> s
     result = "\n".join(cleaned_lines)
     result = re.sub(r"\n{3,}", "\n\n", result)
 
-    # Убираем строки-голосовалки: «❤️ - да», «👎 - нет» и т.п.
+    # Убираем многострочные vote-блоки (emoji на одной строке, "- вариант" на следующей)
+    result = re.sub(
+        r'(?m)^[ \t]*(?:[\U0001F000-\U0001FFFF\U0001F900-\U0001F9FF\U0001FA00-\U0001FAFF\u2600-\u27BF\u2300-\u23FF]|\u2764\uFE0F?)[ \t]*\n[ \t]*[-\u2013\u2014]\s*[^\n]*\n?',
+        '', result
+    )
+    # Убираем строки-голосовалки на одной строке: «❤️ - да», «👎 - нет» и т.п.
     result = re.sub(
         r"(?m)^(?:[\U0001F000-\U0001FFFF]|[\u2600-\u27BF]|[\u2300-\u23FF]|\u2764\uFE0F?)\s*[-\u2013\u2014]\s*.{1,80}$\n?",
         "", result
