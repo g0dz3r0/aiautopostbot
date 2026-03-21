@@ -170,7 +170,6 @@ class EditFooterState(StatesGroup):
 class SettingsState(StatesGroup):
     waiting_schedule = State()
     waiting_blacklist = State()
-    waiting_interval = State()
     waiting_timezone = State()
 
 
@@ -714,6 +713,18 @@ async def add_source_start(message: Message, state: FSMContext, session: AsyncSe
         await message.answer(_no_access_msg(lang))
         return
 
+    if not getattr(user, "groq_api_key", None) and user.role != UserRole.SUPER_ADMIN:
+        await message.answer(
+            "🔑 <b>Groq API ключ не привязан</b>\n\n"
+            "Для добавления источников необходим Groq API ключ.\n"
+            "Получи бесплатный ключ на <b>console.groq.com</b> и добавь его в 👤 Профиль → Groq API Key."
+            if lang == "ru" else
+            "🔑 <b>Groq API key not connected</b>\n\n"
+            "A Groq API key is required to add sources.\n"
+            "Get a free key at <b>console.groq.com</b> and add it in 👤 Profile → Groq API Key."
+        )
+        return
+
     can, msg = await subscription_service.check_source_limit(session, user, project.id)
     if not can:
         await message.answer(msg)
@@ -1199,6 +1210,19 @@ async def _show_queue_page(
         await message.answer(_no_access_msg(get_lang(user)))
         return
 
+    if not getattr(user, "groq_api_key", None) and user.role != UserRole.SUPER_ADMIN:
+        lang = get_lang(user)
+        await message.answer(
+            "🔑 <b>Groq API ключ не привязан</b>\n\n"
+            "Для работы бота необходим Groq API ключ.\n"
+            "Получи бесплатный ключ на <b>console.groq.com</b> и добавь его в 👤 Профиль → Groq API Key."
+            if lang == "ru" else
+            "🔑 <b>Groq API key not connected</b>\n\n"
+            "A Groq API key is required to use the bot.\n"
+            "Get a free key at <b>console.groq.com</b> and add it in 👤 Profile → Groq API Key."
+        )
+        return
+
     # Общее количество постов в очереди
     total = await session.scalar(
         select(func.count(PostDraft.id)).where(
@@ -1262,7 +1286,13 @@ async def _show_queue_page(
             except Exception:
                 await message.answer(display_text, reply_markup=kb)
         else:
-            await message.answer(display_text, reply_markup=kb)
+            try:
+                await message.answer(display_text, reply_markup=kb)
+            except Exception:
+                # HTML malformed — fallback to plain text
+                from bs4 import BeautifulSoup as _BS
+                plain = _BS(display_text, "html.parser").get_text("\n", strip=True)
+                await message.answer(plain[:4096], reply_markup=kb)
 
     # Пагинация — кнопка «Ещё» после последнего поста если есть больше
     if end < total:
@@ -1846,6 +1876,8 @@ async def cb_preview(callback: CallbackQuery, session: AsyncSession, project: Pr
                 media_input = BufferedInputFile(raw_bytes, filename="preview.mp4")
         elif not media_source.startswith("http"):
             media_input = media_source  # fallback file_id без watermark
+        else:
+            media_input = media_source  # fallback: отправляем по URL напрямую
 
     # Telegram лимит caption = 1024 символа; overflow шлём отдельным сообщением
     caption = text[:1024]
@@ -2446,13 +2478,11 @@ def _settings_kb(lang: str = "ru") -> InlineKeyboardMarkup:
     if lang == "ru":
         return InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="⏰ Расписание публикаций", callback_data="settings:schedule")],
-            [InlineKeyboardButton(text="🕐 Интервал между постами", callback_data="settings:interval")],
             [InlineKeyboardButton(text="🌍 Часовой пояс",          callback_data="settings:timezone")],
             [InlineKeyboardButton(text="🚫 Черный список слов",    callback_data="settings:blacklist")],
         ])
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⏰ Publication schedule",  callback_data="settings:schedule")],
-        [InlineKeyboardButton(text="🕐 Interval between posts", callback_data="settings:interval")],
         [InlineKeyboardButton(text="🌍 Timezone",              callback_data="settings:timezone")],
         [InlineKeyboardButton(text="🚫 Keyword blacklist",     callback_data="settings:blacklist")],
     ])
@@ -2490,7 +2520,6 @@ async def show_settings(message: Message, session: AsyncSession, user: User, pro
         except Exception:
             pass
 
-    min_interval = getattr(project, "min_post_interval", 30)
     utc_offset = getattr(project, "schedule_utc_offset", 3)
     tz_display = f"UTC+{utc_offset}" if utc_offset >= 0 else f"UTC{utc_offset}"
 
@@ -2502,11 +2531,6 @@ async def show_settings(message: Message, session: AsyncSession, user: User, pro
             "━━━━━━━━━━━━━━━\n"
             f"Сейчас: <b>{schedule_text}</b>\n"
             "Без расписания — посты публикуются сразу после одобрения.\n\n"
-            "━━━━━━━━━━━━━━━\n"
-            "🕐 <b>ИНТЕРВАЛ МЕЖДУ ПОСТАМИ</b>\n"
-            "━━━━━━━━━━━━━━━\n"
-            f"Сейчас: <b>{min_interval} мин.</b>\n"
-            "Минимальное время между двумя публикациями в канал.\n\n"
             "━━━━━━━━━━━━━━━\n"
             "🌍 <b>ЧАСОВОЙ ПОЯС</b>\n"
             "━━━━━━━━━━━━━━━\n"
@@ -2528,11 +2552,6 @@ async def show_settings(message: Message, session: AsyncSession, user: User, pro
             "━━━━━━━━━━━━━━━\n"
             f"Current: <b>{schedule_text}</b>\n"
             "Without schedule — posts are published immediately after approval.\n\n"
-            "━━━━━━━━━━━━━━━\n"
-            "🕐 <b>INTERVAL BETWEEN POSTS</b>\n"
-            "━━━━━━━━━━━━━━━\n"
-            f"Current: <b>{min_interval} min.</b>\n"
-            "Minimum time between two publications in the channel.\n\n"
             "━━━━━━━━━━━━━━━\n"
             "🌍 <b>TIMEZONE</b>\n"
             "━━━━━━━━━━━━━━━\n"
@@ -2662,40 +2681,6 @@ async def process_blacklist(message: Message, state: FSMContext, session: AsyncS
         f"<code>{', '.join(words[:20])}{'...' if len(words) > 20 else ''}</code>"
     )
 
-
-@router.callback_query(F.data == "settings:interval")
-async def cb_settings_interval(callback: CallbackQuery, state: FSMContext, project: Project):
-    assert isinstance(callback.message, Message)
-    current = getattr(project, "min_post_interval", 30)
-    await state.set_state(SettingsState.waiting_interval)
-    await callback.answer()
-    await callback.message.answer(
-        f"🕐 <b>Интервал между постами</b>\n\n"
-        f"Сейчас: <b>{current} мин.</b>\n\n"
-        f"Введи минимальное время (в минутах) между двумя публикациями в канал.\n"
-        f"Например: <code>30</code> — не чаще раза в полчаса\n"
-        f"<code>0</code> — без ограничений\n\n"
-        f"/cancel для отмены."
-    )
-
-
-@router.message(SettingsState.waiting_interval, F.text)
-async def process_interval(message: Message, state: FSMContext, session: AsyncSession, project: Project):
-    text = (message.text or "").strip()
-    if text == "/cancel":
-        await state.clear()
-        await message.answer("❌ Отменено.")
-        return
-    if not text.isdigit() or int(text) > 1440:
-        await message.answer("⚠️ Введи число от 0 до 1440 (минуты).")
-        return
-    project.min_post_interval = int(text)
-    await session.commit()
-    await state.clear()
-    if int(text) == 0:
-        await message.answer("✅ Ограничение интервала отключено.")
-    else:
-        await message.answer(f"✅ Интервал сохранён: <b>{text} мин.</b>")
 
 
 @router.callback_query(F.data == "settings:timezone")

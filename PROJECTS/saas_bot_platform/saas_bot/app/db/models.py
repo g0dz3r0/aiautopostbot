@@ -132,6 +132,7 @@ class User(Base):
     last_reset_at           : Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     is_trial    : Mapped[bool]          = mapped_column(Boolean, default=False)  # пробный период 3 дня
+    trial_welcomed : Mapped[bool]       = mapped_column(Boolean, default=False)  # показали сообщение о триале
     is_active   : Mapped[bool]          = mapped_column(Boolean, default=True)
     referral_code   : Mapped[Optional[str]] = mapped_column(String(16), unique=True, nullable=True)
     referred_by_id  : Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("user.id", ondelete="SET NULL"), nullable=True)

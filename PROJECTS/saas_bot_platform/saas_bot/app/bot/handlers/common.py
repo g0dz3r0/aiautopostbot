@@ -127,14 +127,16 @@ async def cmd_start(message: Message, user: User, session: AsyncSession):
         project = proj_result.scalar_one_or_none()
         is_new = project and not project.telegram_channel_id
 
-        if user.is_trial:
+        if user.is_trial and not user.trial_welcomed:
+            user.trial_welcomed = True
+            await session.commit()
             days = subscription_service.days_left(user)
             days_str = t("trial_days", lang, days=days) if days is not None else "—"
             await message.answer(
                 t("welcome_trial", lang, plan=limits["name"], days=days_str),
                 reply_markup=kb_paid_user(lang),
             )
-        else:
+        elif user.is_trial:
             exp = t("expiry_prefix", lang, date=user.subscription_expires_at.strftime("%d.%m.%Y")) if user.subscription_expires_at else ""
             await message.answer(
                 t("welcome_paid", lang, plan=limits["name"], exp=exp),

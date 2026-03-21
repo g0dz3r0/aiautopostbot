@@ -14,8 +14,10 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from sqlalchemy import func
 from app.db.models import PostDraft, PostStatus, Project, Source, SourceStatus, SourceType, User
 from app.services.ai_service import rewrite_post, summarize_post
+from app.services import maintenance as _maintenance
 
 
 def _channel_to_url(source_url: str) -> str:
@@ -660,6 +662,16 @@ async def parse_source(
             # После замены убираем лишние пробелы
             ai_text = re.sub(r" {2,}", " ", ai_text)
             ai_text = ai_text.strip()
+            # Фикс битого HTML от AI: убираем <a> теги с невалидным href.
+            # Telegram принимает только href начинающийся с http://, https://, tg://.
+            # Всё остальное (пустой href, href с HTML-мусором и т.д.) → оставляем только текст ссылки.
+            def _fix_a_tag(m: re.Match) -> str:
+                attrs, inner = m.group(1), m.group(2)
+                href_m = re.search(r'href=["\']([^"\']*)["\']', attrs)
+                if href_m and href_m.group(1).startswith(("http://", "https://", "tg://")):
+                    return m.group(0)  # валидная ссылка — оставляем
+                return inner  # битый/пустой href — оставляем только текст
+            ai_text = re.sub(r'<a(\s[^>]*)>(.*?)</a>', _fix_a_tag, ai_text, flags=re.DOTALL)
 
         # Получаем футер канала если есть
         footer = ""
@@ -759,6 +771,11 @@ async def run_parser(session_factory: async_sessionmaker, bot=None, admin_ids: O
                         if proj_user:
                             user_groq_key = proj_user.groq_api_key or None
 
+                    # Пропускаем источник если у пользователя нет Groq ключа
+                    if not user_groq_key:
+                        logger.debug(f"Source {fresh_source.name}: skipped — no Groq API key for user")
+                        continue
+
                     count = await parse_source(db_session, fresh_source, http_session, user_groq_key=user_groq_key)
                     if count:
                         total_new += count
@@ -801,7 +818,7 @@ async def run_parser(session_factory: async_sessionmaker, bot=None, admin_ids: O
                 logger.error(f"Notify admin failed: {e}")
 
     # Уведомляем каждого юзера о новых постах в его очереди
-    if new_by_project:
+    if new_by_project and not _maintenance.is_active():
         async with session_factory() as db_session:
             for project_id, count in new_by_project.items():
                 try:
@@ -813,10 +830,17 @@ async def run_parser(session_factory: async_sessionmaker, bot=None, admin_ids: O
                     proj_user = user_res.scalar_one_or_none()
                     if not proj_user or (admin_ids and proj_user.telegram_id in admin_ids):
                         continue  # не дублируем уведомление для admin
-                    word = "пост" if count == 1 else "поста" if count < 5 else "постов"
+                    # Показываем общее кол-во постов в очереди (не только новые)
+                    total_pending = await db_session.scalar(
+                        select(func.count(PostDraft.id)).where(
+                            PostDraft.project_id == project_id,
+                            PostDraft.status == PostStatus.PENDING_APPROVAL,
+                        )
+                    ) or count
+                    word = "пост" if total_pending == 1 else "поста" if total_pending < 5 else "постов"
                     await bot.send_message(
                         proj_user.telegram_id,
-                        f"🔔 <b>{count} новых {word}</b> в очереди на проверку\n"
+                        f"🔔 <b>{total_pending} {word}</b> ожидают проверки в очереди\n"
                         f"Нажми 📝 Очередь постов чтобы просмотреть.",
                         parse_mode="HTML",
                     )
