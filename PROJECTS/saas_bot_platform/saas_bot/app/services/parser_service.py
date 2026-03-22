@@ -233,6 +233,20 @@ def _detect_language(text: str) -> str:
 
 
 
+def _join_word_by_word(text: str) -> str:
+    """Если пост — word-by-word reveal (большинство строк очень короткие), склеивает всё в нормальный текст.
+    Короткие строки ≤ 20 символов составляют ≥ 60% — признак пословного форматирования."""
+    lines = [l for l in text.split("\n") if l.strip()]
+    if len(lines) < 5:
+        return text
+    short = sum(1 for l in lines if len(l.strip()) <= 20)
+    if short / len(lines) < 0.60:
+        return text
+    # Склеиваем все строки через пробел (убираем и \n и \n\n)
+    joined = " ".join(l.strip() for l in text.split("\n") if l.strip())
+    return re.sub(r" {2,}", " ", joined).strip()
+
+
 def clean_post(text: str, source_name: str = "", footer_template: str = "") -> str:
     """Убирает рекламу, @mentions, t.me ссылки. Добавляет футер и источник."""
     if not text:
@@ -644,8 +658,9 @@ async def parse_source(
 
         base_text = post["text"]
 
-        # Нормализуем одиночные переносы строк в пробелы (word-by-word reveal → нормальный текст)
-        # Сохраняем двойные \n (разделители абзацев) и строки-списки (•, -, ✅ и т.д.)
+        # Нормализуем word-by-word reveal: если большинство строк очень короткие — склеиваем всё
+        base_text = _join_word_by_word(base_text)
+        # Одиночные \n → пробел (сохраняем \n\n как разделители абзацев и строки-списки)
         base_text = re.sub(r"(?<!\n)\n(?!\n)(?![\n•\-–—✅❌⚡🔥📌⭐])", " ", base_text)
         base_text = re.sub(r" {2,}", " ", base_text).strip()
 
@@ -679,6 +694,8 @@ async def parse_source(
 
         # Нормализуем переносы в AI тексте
         if ai_text:
+            # Word-by-word в выводе AI — склеить всё
+            ai_text = _join_word_by_word(ai_text)
             # Убираем 3+ переносов → двойной
             ai_text = re.sub(r"\n{3,}", "\n\n", ai_text)
             # Убираем одиночные переносы внутри абзаца (не между абзацами)

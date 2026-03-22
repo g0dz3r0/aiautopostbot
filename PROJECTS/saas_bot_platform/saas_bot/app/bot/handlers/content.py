@@ -1174,6 +1174,12 @@ def _normalize_display_text(text: str) -> str:
         r'(?m)^(?:[\U0001F000-\U0001FFFF]|[\u2600-\u27BF]|[\u2300-\u23FF]|\u2764\uFE0F?)\s*[-\u2013\u2014]\s*.{1,80}$\n?',
         '', t
     )
+    # Word-by-word reveal: если большинство строк короткие — склеить в нормальный текст
+    lines = [l for l in t.split("\n") if l.strip()]
+    if len(lines) >= 5:
+        short = sum(1 for l in lines if len(l.strip()) <= 20)
+        if short / len(lines) >= 0.60:
+            t = " ".join(l.strip() for l in t.split("\n") if l.strip())
     # Normalize single \n → space (preserve \n\n paragraph breaks)
     t = _re2.sub(r"(?<!\n)\n(?!\n)", " ", t)
     return _re2.sub(r" {2,}", " ", t).strip()
