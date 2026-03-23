@@ -270,14 +270,14 @@ def clean_post(text: str, source_name: str = "", footer_template: str = "") -> s
         # Строка — только @mention
         if re.fullmatch(r"@\w+", stripped):
             is_ad = True
-        # Строка — только ссылка (кроме t.me/nft/ — их сохраняем)
-        elif re.fullmatch(r"https?://\S+", stripped) and "t.me/nft/" not in stripped:
+        # Строка — только ссылка
+        elif re.fullmatch(r"https?://\S+", stripped):
             is_ad = True
-        # Строка — только t.me ссылка (кроме t.me/nft/)
-        elif re.fullmatch(r"t\.me/\S+", stripped) and "t.me/nft/" not in stripped:
+        # Строка — только t.me ссылка
+        elif re.fullmatch(r"t\.me/\S+", stripped):
             is_ad = True
         # Строка состоит только из HTML-ссылок на t.me (новый формат после _html_to_tg)
-        elif re.fullmatch(r'(?:\s*<a\s[^>]*href=["\']https?://t\.me/(?!nft/)[^"\']*["\'][^>]*>.*?</a>\s*[|•\-–—]?\s*)+', stripped, re.DOTALL) and "t.me/nft/" not in stripped:
+        elif re.fullmatch(r'(?:\s*<a\s[^>]*href=["\']https?://t\.me/[^"\']*["\'][^>]*>.*?</a>\s*[|•\-–—]?\s*)+', stripped, re.DOTALL):
             is_ad = True
         # Строка — «— @channel» или «• @channel»
         elif re.match(r"^[•\-–—]\s*@\w+", stripped):
@@ -307,11 +307,11 @@ def clean_post(text: str, source_name: str = "", footer_template: str = "") -> s
         if is_ad:
             continue
 
-        # Убираем inline t.me ссылки и @mentions внутри строки (t.me/nft/ не трогаем)
-        cleaned = re.sub(r"\s*https?://t\.me/(?!nft/)\S+", "", line)
-        cleaned = re.sub(r"\s*t\.me/(?!nft/)\S+", "", cleaned)
+        # Убираем inline t.me ссылки и @mentions внутри строки
+        cleaned = re.sub(r"\s*https?://t\.me/\S+", "", line)
+        cleaned = re.sub(r"\s*t\.me/\S+", "", cleaned)
         # Убираем HTML-ссылки на t.me (формат <a href="https://t.me/...">text</a>)
-        cleaned = re.sub(r'\s*<a\s[^>]*href=["\']https?://t\.me/(?!nft/)[^"\']*["\'][^>]*>.*?</a>', "", cleaned, flags=re.DOTALL)
+        cleaned = re.sub(r'\s*<a\s[^>]*href=["\']https?://t\.me/[^"\']*["\'][^>]*>.*?</a>', "", cleaned, flags=re.DOTALL)
         cleaned = re.sub(r"\s+@\w+\s*$", "", cleaned)   # @mention в конце
         cleaned = re.sub(r"^\s*@\w+\s+", "", cleaned)   # @mention в начале
         cleaned = _URL_SHORTENERS.sub("", cleaned)       # убираем URL-сокращатели
@@ -377,7 +377,7 @@ def clean_post(text: str, source_name: str = "", footer_template: str = "") -> s
     result = re.sub(r"\n{3,}", "\n\n", result)
 
     # Финальная зачистка: убираем любые оставшиеся <a> ссылки на t.me и tg:// (футер канала-источника)
-    result = re.sub(r'\s*<a\s[^>]*href=["\']https?://t\.me/(?!nft/)[^"\']*["\'][^>]*>.*?</a>', '', result, flags=re.DOTALL)
+    result = re.sub(r'\s*<a\s[^>]*href=["\']https?://t\.me/[^"\']*["\'][^>]*>.*?</a>', '', result, flags=re.DOTALL)
     result = re.sub(r'\s*<a\s[^>]*href=["\']tg://[^"\']*["\'][^>]*>.*?</a>', '', result, flags=re.DOTALL)
     # Убираем строки, ставшие пустыми после зачистки
     result = "\n".join(line for line in result.split("\n") if line.strip())
@@ -550,10 +550,12 @@ async def fetch_channel_posts(session: aiohttp.ClientSession, source_url: str, l
                 media_type = "photo"
 
         if not media_url:
-            video_tag = msg.find("video")
+            video_wrap = msg.find("div", class_="tgme_widget_message_video_wrap")
+            video_tag = video_wrap.find("video") if video_wrap else msg.find("video")
             if video_tag and video_tag.get("src"):
                 media_url = video_tag["src"]
-                media_type = "video"
+                # GIF/анимация имеет атрибут loop; обычное видео — нет
+                media_type = "animation" if video_tag.has_attr("loop") else "video"
 
         posts.append({
             "text": text,
@@ -664,7 +666,10 @@ async def parse_source(
         base_text = re.sub(r"(?<!\n)\n(?!\n)(?![\n•\-–—✅❌⚡🔥📌⭐])", " ", base_text)
         base_text = re.sub(r" {2,}", " ", base_text).strip()
 
-        # Удаляем слова из черного списка из текста поста
+        # Сохраняем текст до применения blacklist для корректной проверки _is_mostly_ad
+        pre_blacklist_text = base_text
+
+        # Удаляем слова из черного списка из текста поста (не пропускаем пост — только убираем слова)
         if keyword_blacklist:
             import re as _re
             for kw in keyword_blacklist:
@@ -741,8 +746,9 @@ async def parse_source(
         final_text = clean_post(ai_text if ai_text else base_text, source.name, footer_template=footer)
 
         # Детектор рекламного поста — пропускаем если пост почти весь реклама
+        # Используем pre_blacklist_text чтобы blacklist-удаления не влияли на детектор
         content_only = final_text.split("\n\n")[0] if "\n\n" in final_text else final_text
-        if _is_mostly_ad(base_text, content_only):
+        if _is_mostly_ad(pre_blacklist_text, content_only):
             log.info(f"Source {source.name}: skipped ad post ({len(base_text.split())}w -> {len(content_only.split())}w)")
             continue
 
