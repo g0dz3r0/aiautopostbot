@@ -1375,10 +1375,11 @@ async def cb_queue_delete_all_do(
 ):
     assert isinstance(callback.message, Message)
     await callback.answer()
+    from sqlalchemy import update as _update
     result = await session.execute(
-        delete(PostDraft).where(
-            PostDraft.project_id == project.id, PostDraft.status == PostStatus.PENDING_APPROVAL
-        )
+        _update(PostDraft)
+        .where(PostDraft.project_id == project.id, PostDraft.status == PostStatus.PENDING_APPROVAL)
+        .values(status=PostStatus.REJECTED)
     )
     await session.commit()
     deleted = result.rowcount
