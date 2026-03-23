@@ -2606,7 +2606,7 @@ async def show_settings(message: Message, session: AsyncSession, user: User, pro
             "🚫 <b>ЧЕРНЫЙ СПИСОК СЛОВ</b>\n"
             "━━━━━━━━━━━━━━━\n"
             f"Сейчас: <b>{blacklist_text}</b>\n"
-            "Посты с этими словами пропускаются до AI-обработки.\n\n"
+            "Эти слова автоматически убираются из текста поста.\n\n"
             "Нажми кнопку для изменения:",
             reply_markup=_settings_kb(lang),
         )
@@ -2627,7 +2627,7 @@ async def show_settings(message: Message, session: AsyncSession, user: User, pro
             "🚫 <b>KEYWORD BLACKLIST</b>\n"
             "━━━━━━━━━━━━━━━\n"
             f"Current: <b>{blacklist_text}</b>\n"
-            "Posts with these words are skipped before AI processing.\n\n"
+            "These words are automatically removed from post text.\n\n"
             "Press a button to change:",
             reply_markup=_settings_kb(lang),
         )
@@ -2711,7 +2711,7 @@ async def cb_settings_blacklist(callback: CallbackQuery, state: FSMContext, proj
         f"Текущий: <b>{current_text}</b>\n\n"
         f"Введи слова через запятую:\n"
         f"<code>казино, ставки, реклама</code>\n\n"
-        f"Посты содержащие эти слова будут автоматически пропускаться.\n"
+        f"Эти слова будут автоматически убираться из текста постов.\n"
         f"Напиши <b>off</b> чтобы очистить список.\n"
         f"/cancel для отмены."
     )
