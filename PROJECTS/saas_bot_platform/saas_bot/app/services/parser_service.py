@@ -591,6 +591,15 @@ async def parse_source(
 
     log = logging.getLogger(__name__)
 
+    # ── Dedup layer 0: seen_post_ids в Source (не зависит от PostDraft — работает даже после очистки очереди) ──
+    import json as _json
+    seen_ids_persistent: list[str] = []
+    if source.seen_post_ids:
+        try:
+            seen_ids_persistent = _json.loads(source.seen_post_ids)
+        except Exception:
+            pass
+
     # ── Dedup layer 1: source_post_id (exact match — надёжнее всего) ──
     existing_post_ids_result = await db_session.execute(
         select(PostDraft.source_post_id).where(
@@ -599,6 +608,8 @@ async def parse_source(
         )
     )
     existing_post_ids: set[str] = {row[0] for row in existing_post_ids_result.fetchall() if row[0]}
+    # Добавляем persistent seen IDs (из Source) — не потеряются при очистке очереди
+    existing_post_ids.update(seen_ids_persistent)
 
     # ── Dedup layer 2: text hash (fallback для постов без post_id или старых записей) ──
     existing_result = await db_session.execute(
@@ -768,6 +779,10 @@ async def parse_source(
         if post_id:
             existing_post_ids.add(post_id)
         new_count += 1
+
+    # Сохраняем seen_post_ids в Source (последние 500) — независимо от PostDraft
+    all_seen = list(existing_post_ids)[-500:]
+    source.seen_post_ids = _json.dumps(all_seen)
 
     # Обновляем время последнего парсинга всегда (даже если нет новых постов)
     source.last_parsed_at = datetime.now(timezone.utc)

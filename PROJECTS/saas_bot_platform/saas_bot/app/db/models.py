@@ -262,6 +262,7 @@ class Source(Base):
     default_style   : Mapped[Optional[str]] = mapped_column(String(20), nullable=True)    # стиль по умолчанию
     total_collected : Mapped[int]           = mapped_column(Integer, default=0)
     last_parsed_at  : Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)  # когда последний раз парсился
+    seen_post_ids   : Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON: последние 500 seen post_id (не зависит от PostDraft)
     created_at      : Mapped[datetime]      = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     project : Mapped["Project"] = relationship("Project", back_populates="sources")
