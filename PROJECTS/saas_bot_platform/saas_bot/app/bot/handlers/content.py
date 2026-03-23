@@ -1215,9 +1215,11 @@ def _build_post_display(draft: "PostDraft", sources_map: dict) -> str:  # type: 
     else:
         display_text = header + (ai_clean or orig_clean)[:3000]
 
-    # Бейдж: есть фото из источника, но пользователь ещё не добавил custom_media
+    # Бейдж: есть медиа из источника, но пользователь ещё не добавил custom_media
     if draft.media_url and not draft.custom_media:
-        display_text += "\n\n🖼 <i>Есть фото из источника</i>"
+        media_icon = "🎬" if draft.media_type in ("video", "animation") else "🖼"
+        media_label = "видео/GIF" if draft.media_type in ("video", "animation") else "фото"
+        display_text += f"\n\n{media_icon} <i>Есть {media_label} из источника</i>"
 
     # Strip malformed <a> tags (no href) — Telegram rejects them with parse error
     import re as _re_fix
@@ -1691,32 +1693,51 @@ async def cb_use_original_media(callback: CallbackQuery, session: AsyncSession, 
 
     await callback.answer("⏳ Загружаю медиа...")
 
-    # Скачиваем фото и отправляем боту чтобы получить file_id
+    # Скачиваем медиа и отправляем боту чтобы получить постоянный file_id
     try:
         import aiohttp as _aiohttp
         from aiogram.types import BufferedInputFile
         async with _aiohttp.ClientSession() as http:
-            async with http.get(draft.media_url, timeout=_aiohttp.ClientTimeout(total=15)) as resp:
+            async with http.get(draft.media_url, timeout=_aiohttp.ClientTimeout(total=20),
+                                headers={"User-Agent": "Mozilla/5.0"}) as resp:
                 if resp.status == 200:
                     data = await resp.read()
-                    ext = "jpg" if draft.media_type == "photo" else "mp4"
-                    input_file = BufferedInputFile(data, filename=f"media.{ext}")
-                    # Отправляем во временное сообщение чтобы получить file_id
-                    sent = await callback.message.answer_photo(
-                        photo=input_file,
-                        caption="✅ Оригинальное фото добавлено к посту",
-                        reply_markup=kb_moderation(draft_id, has_media=True),
-                    )
-                    # Сохраняем file_id для дальнейшей публикации
-                    if sent.photo:
-                        draft.custom_media = sent.photo[-1].file_id
-                    await session.commit()
+                    mtype = draft.media_type or "photo"
+                    kb = kb_moderation(draft_id, has_media=True)
+                    sent = None
+                    if mtype == "video":
+                        input_file = BufferedInputFile(data, filename="media.mp4")
+                        sent = await callback.message.answer_video(
+                            video=input_file,
+                            caption="✅ Видео из источника добавлено к посту",
+                            reply_markup=kb,
+                        )
+                        file_id = sent.video.file_id if sent and sent.video else None
+                    elif mtype == "animation":
+                        input_file = BufferedInputFile(data, filename="media.mp4")
+                        sent = await callback.message.answer_animation(
+                            animation=input_file,
+                            caption="✅ GIF из источника добавлен к посту",
+                            reply_markup=kb,
+                        )
+                        file_id = sent.animation.file_id if sent and sent.animation else None
+                    else:
+                        input_file = BufferedInputFile(data, filename="media.jpg")
+                        sent = await callback.message.answer_photo(
+                            photo=input_file,
+                            caption="✅ Фото из источника добавлено к посту",
+                            reply_markup=kb,
+                        )
+                        file_id = sent.photo[-1].file_id if sent and sent.photo else None
+                    if file_id:
+                        draft.custom_media = file_id
+                        await session.commit()
                     try:
                         await callback.message.edit_reply_markup(reply_markup=None)
                     except Exception:
                         pass
                     return
-    except Exception as e:
+    except Exception:
         pass
 
     # Если не удалось скачать — сохраняем URL как есть
