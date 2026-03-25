@@ -2,7 +2,7 @@
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import aiohttp
@@ -394,6 +394,14 @@ async def publish_pending(bot: Bot, session_factory: async_sessionmaker) -> int:
             project = proj_result.scalar_one_or_none()
             if not project:
                 continue
+
+            # Пропускаем посты которые висят APPROVED слишком долго (>48ч) — скорее всего тестовые/случайные
+            approved_at = getattr(fresh, "approved_at", None)
+            if approved_at:
+                age = datetime.now(timezone.utc) - approved_at
+                if age > timedelta(hours=48):
+                    logger.warning(f"Draft {fresh.id}: skipped — approved {int(age.total_seconds()//3600)}h ago, too stale")
+                    continue
 
             # Проверяем расписание
             utc_offset = getattr(project, "schedule_utc_offset", 3)

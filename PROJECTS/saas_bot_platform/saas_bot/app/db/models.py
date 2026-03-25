@@ -282,6 +282,7 @@ class PostDraft(Base):
     custom_media     : Mapped[Optional[str]]  = mapped_column(String(2000))   # вручную добавленное медиа (file_id)
     status           : Mapped[PostStatus]     = mapped_column(SQLEnum(PostStatus), default=PostStatus.PENDING_APPROVAL)
     approved_by      : Mapped[Optional[int]]  = mapped_column(BigInteger)
+    approved_at      : Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     published_to_channel : Mapped[Optional[str]] = mapped_column(String(255), nullable=True)  # в какой канал опубликован
     published_message_id : Mapped[Optional[int]]  = mapped_column(BigInteger, nullable=True)   # message_id в канале
     published_at     : Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -241,6 +241,8 @@ async def approve_post(
 
     draft.status = PostStatus.APPROVED
     draft.approved_by = user.telegram_id
+    from datetime import datetime, timezone as _tz
+    draft.approved_at = datetime.now(_tz.utc)
     await session.commit()
     return {"ok": True}
 

@@ -1447,6 +1447,7 @@ async def cb_approve(callback: CallbackQuery, session: AsyncSession, user: User,
     # No schedule — publish immediately (original behaviour)
     draft.status = PostStatus.APPROVED
     draft.approved_by = user.telegram_id
+    draft.approved_at = datetime.now(timezone.utc)
     await subscription_service.increment_post_usage(user)
     await session.commit()
 
@@ -1482,6 +1483,7 @@ async def cb_approve_now(callback: CallbackQuery, session: AsyncSession, user: U
 
     draft.status = PostStatus.APPROVED
     draft.approved_by = user.telegram_id
+    draft.approved_at = datetime.now(timezone.utc)
     await subscription_service.increment_post_usage(user)
     await session.commit()
 
@@ -1516,6 +1518,7 @@ async def cb_approve_scheduled(callback: CallbackQuery, session: AsyncSession, u
 
     draft.status = PostStatus.APPROVED
     draft.approved_by = user.telegram_id
+    draft.approved_at = datetime.now(timezone.utc)
     await subscription_service.increment_post_usage(user)
     await session.commit()
 
@@ -1548,6 +1551,7 @@ async def cb_approve_slot(callback: CallbackQuery, session: AsyncSession, user: 
 
     draft.status = PostStatus.APPROVED
     draft.approved_by = user.telegram_id
+    draft.approved_at = datetime.now(timezone.utc)
     draft.scheduled_for = slot
     await subscription_service.increment_post_usage(user)
     await session.commit()
