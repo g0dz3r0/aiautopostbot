@@ -23,11 +23,65 @@ _VALID_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TG_TAGS = {'b', 'i', 'u', 's', 'code', 'pre', 'em', 'strong', 'strike', 'del', 'ins', 'a', 'tg-spoiler', 'blockquote'}
+
+
+def _fix_telegram_html(text: str) -> str:
+    """Исправляет типичные HTML-ошибки от AI перед отправкой в Telegram:
+    - <a> без href или с невалидным href → убирает тег, оставляет текст
+    - несовпадающие/незакрытые теги → выравнивает через стек
+    """
+    # Шаг 1: убираем <a> с невалидным href
+    def _fix_a(m: re.Match) -> str:
+        attrs, inner = m.group(1), m.group(2)
+        href_m = re.search(r'href=["\']([^"\']*)["\']', attrs)
+        if href_m and href_m.group(1).startswith(('http://', 'https://', 'tg://')):
+            return m.group(0)
+        return inner  # убираем <a>, оставляем текст ссылки
+    text = re.sub(r'<a(\s[^>]*)>(.*?)</a>', _fix_a, text, flags=re.DOTALL | re.IGNORECASE)
+
+    # Шаг 2: исправляем несовпадающие/незакрытые теги через стек
+    tag_pattern = re.compile(
+        r'(<(/)?' + r'(?:' + '|'.join(re.escape(t) for t in _TG_TAGS) + r')' + r'(\s[^>]*)?>)',
+        re.IGNORECASE,
+    )
+    stack: list[str] = []
+    result: list[str] = []
+    pos = 0
+    for m in tag_pattern.finditer(text):
+        result.append(text[pos:m.start()])
+        pos = m.end()
+        full_tag = m.group(1)
+        is_close = bool(m.group(2))
+        # извлекаем имя тега
+        tag_name = re.match(r'</?([a-z][a-z0-9-]*)', full_tag, re.IGNORECASE).group(1).lower()  # type: ignore[union-attr]
+        if is_close:
+            if stack and stack[-1] == tag_name:
+                stack.pop()
+                result.append(full_tag)
+            elif tag_name in stack:
+                # закрываем промежуточные теги в правильном порядке
+                while stack and stack[-1] != tag_name:
+                    result.append(f'</{stack.pop()}>')
+                stack.pop()
+                result.append(full_tag)
+            # иначе — лишний закрывающий тег без открывающего, пропускаем
+        else:
+            stack.append(tag_name)
+            result.append(full_tag)
+    result.append(text[pos:])
+    # закрываем незакрытые теги
+    for tag in reversed(stack):
+        result.append(f'</{tag}>')
+    return ''.join(result)
+
 
 def sanitize_html(text: str) -> str:
     """Escape bare &, < and > in text for Telegram HTML parse_mode,
     while preserving valid Telegram HTML tags (<b>, <i>, <a href=...>, etc.)."""
-    # Step 0: normalize smart/curly quotes to straight quotes (keyboards auto-correct these)
+    # Step 0: fix malformed HTML (mismatched tags, invalid <a> href) before escaping
+    text = _fix_telegram_html(text)
+    # Step 0b: normalize smart/curly quotes to straight quotes (keyboards auto-correct these)
     text = text.replace('\u201c', '"').replace('\u201d', '"')
     text = text.replace('\u2018', "'").replace('\u2019', "'")
     # Step 1: escape bare & (not already a valid HTML entity)
@@ -282,7 +336,26 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
                     draft.published_at = datetime.now(timezone.utc)
             success = True
         except Exception as e:
-            logger.error(f"Failed to publish to {channel}: {e}")
+            if "can't parse entities" in str(e).lower():
+                # HTML сломан несмотря на _fix_telegram_html — отправляем без разметки
+                try:
+                    from bs4 import BeautifulSoup as _BS
+                    plain_text = _BS(channel_text, 'html.parser').get_text()
+                    sent_msg = await bot.send_message(
+                        chat_id=channel, text=plain_text,
+                        link_preview_options=LinkPreviewOptions(is_disabled=True),
+                    )
+                    logger.warning(f"Published draft {draft.id} to {channel} as plain text (HTML was broken)")
+                    if not success:
+                        draft.published_to_channel = channel
+                        if sent_msg:
+                            draft.published_message_id = sent_msg.message_id
+                            draft.published_at = datetime.now(timezone.utc)
+                    success = True
+                except Exception as plain_err:
+                    logger.error(f"Failed to publish to {channel} even as plain text: {plain_err}")
+            else:
+                logger.error(f"Failed to publish to {channel}: {e}")
 
     if success:
         draft.status = PostStatus.PUBLISHED
