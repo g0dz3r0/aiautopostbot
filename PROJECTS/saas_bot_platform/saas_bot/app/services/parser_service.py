@@ -661,21 +661,23 @@ async def parse_source(
                 log.debug(f"Source {source.name}: skipped old post ({post_date})")
                 continue
 
-        # Проверяем по хэшу текста (для Twitter и старых записей без post_id)
-        if post["hash"] in existing_hashes:
+        # Нормализуем текст ДО проверки хешей — чтобы хеш совпадал с тем, что хранится в БД
+        base_text = post["text"]
+        base_text = _join_word_by_word(base_text)
+        # Одиночные \n → пробел (сохраняем \n\n как разделители абзацев и строки-списки)
+        base_text = re.sub(r"(?<!\n)\n(?!\n)(?![\n•\-–—✅❌⚡🔥📌⭐])", " ", base_text)
+        base_text = re.sub(r" {2,}", " ", base_text).strip()
+
+        # Проверяем по хэшу текста (для постов без post_id или старых записей)
+        # Проверяем ОБА варианта: сырой хеш (post["hash"]) И нормализованный (_text_hash(base_text))
+        # Это нужно потому что post["hash"] считается от сырого текста, а в БД хранится уже нормализованный
+        norm_text_hash = _text_hash(base_text)
+        if post["hash"] in existing_hashes or norm_text_hash in existing_hashes:
             continue
         norm_h = _normalized_hash(post["text"])
         if norm_h in existing_norm_hashes:
             log.info(f"Source {source.name}: skipped near-duplicate (cross-source)")
             continue
-
-        base_text = post["text"]
-
-        # Нормализуем word-by-word reveal: если большинство строк очень короткие — склеиваем всё
-        base_text = _join_word_by_word(base_text)
-        # Одиночные \n → пробел (сохраняем \n\n как разделители абзацев и строки-списки)
-        base_text = re.sub(r"(?<!\n)\n(?!\n)(?![\n•\-–—✅❌⚡🔥📌⭐])", " ", base_text)
-        base_text = re.sub(r" {2,}", " ", base_text).strip()
 
         # Сохраняем текст до применения blacklist для корректной проверки _is_mostly_ad
         pre_blacklist_text = base_text
@@ -775,6 +777,7 @@ async def parse_source(
         )
         db_session.add(draft)
         existing_hashes.add(post["hash"])
+        existing_hashes.add(norm_text_hash)  # нормализованный хеш тоже — для кросс-ранового дедупа
         existing_norm_hashes.add(norm_h)
         if post_id:
             existing_post_ids.add(post_id)
