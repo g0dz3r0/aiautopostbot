@@ -43,7 +43,7 @@ async def notify_expiring_subscriptions(bot: Bot):
     async with async_session_factory() as session:
         result = await session.execute(
             select(User).where(
-                User.subscription_expires_at != None,
+                User.subscription_expires_at.isnot(None),
                 User.subscription_plan != SubscriptionPlan.FREE,
                 User.subscription_expires_at > now,
                 User.subscription_expires_at <= soon,
