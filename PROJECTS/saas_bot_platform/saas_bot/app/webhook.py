@@ -126,10 +126,11 @@ from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 import os
 
-from app.web.api import router as dashboard_router
+from app.web.api import router as dashboard_router, health_router
 from app.config.settings import settings as _settings
 
 # Подключаем API роутер
+app.include_router(health_router)
 app.include_router(dashboard_router)
 
 # Отдаём HTML дашборд

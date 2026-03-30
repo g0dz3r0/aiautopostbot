@@ -297,44 +297,72 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
             elif media_file_id:
                 media_input = media_file_id
 
+            # Try userbot publisher if user has it enabled
             sent_msg = None
-            if media_input:
+            userbot_used = False
+            if proj_user and getattr(proj_user, "userbot_enabled", False) and getattr(proj_user, "userbot_session", None):
                 try:
-                    if media_type == "video":
-                        sent_msg = await bot.send_video(
-                            chat_id=channel, video=media_input,
-                            caption=channel_text, parse_mode="HTML"
-                        )
-                    elif media_type == "animation":
-                        sent_msg = await bot.send_animation(
-                            chat_id=channel, animation=media_input,
-                            caption=channel_text, parse_mode="HTML"
-                        )
+                    from app.services import userbot_service as _ub
+                    photo_bytes_for_ub = raw_media_bytes if (raw_media_bytes and media_type == "photo") else None
+                    ub_msg_id = await _ub.send_via_userbot(
+                        session_string=proj_user.userbot_session,
+                        channel=channel,
+                        text=channel_text,
+                        photo_bytes=photo_bytes_for_ub,
+                        media_type=media_type,
+                    )
+                    if ub_msg_id:
+                        logger.info(f"Published draft {draft.id} to {channel} via userbot (msg_id={ub_msg_id})")
+                        if not success:
+                            draft.published_to_channel = channel
+                            draft.published_message_id = ub_msg_id
+                            draft.published_at = datetime.now(timezone.utc)
+                        success = True
+                        userbot_used = True
                     else:
-                        sent_msg = await bot.send_photo(
-                            chat_id=channel, photo=media_input,
-                            caption=channel_text, parse_mode="HTML"
+                        logger.warning(f"Userbot send returned None for {channel}, falling back to bot")
+                except Exception as ub_err:
+                    logger.warning(f"Userbot send failed for {channel}: {ub_err}, falling back to bot")
+
+            if not userbot_used:
+                if media_input:
+                    try:
+                        if media_type == "video":
+                            sent_msg = await bot.send_video(
+                                chat_id=channel, video=media_input,
+                                caption=channel_text, parse_mode="HTML"
+                            )
+                        elif media_type == "animation":
+                            sent_msg = await bot.send_animation(
+                                chat_id=channel, animation=media_input,
+                                caption=channel_text, parse_mode="HTML"
+                            )
+                        else:
+                            sent_msg = await bot.send_photo(
+                                chat_id=channel, photo=media_input,
+                                caption=channel_text, parse_mode="HTML"
+                            )
+                    except Exception as media_err:
+                        logger.error(f"Media send failed ({channel}): {media_err}, fallback to text")
+                        sent_msg = await bot.send_message(
+                            chat_id=channel, text=channel_text,
+                            parse_mode="HTML",
+                            link_preview_options=LinkPreviewOptions(is_disabled=True),
                         )
-                except Exception as media_err:
-                    logger.error(f"Media send failed ({channel}): {media_err}, fallback to text")
+                else:
                     sent_msg = await bot.send_message(
                         chat_id=channel, text=channel_text,
                         parse_mode="HTML",
                         link_preview_options=LinkPreviewOptions(is_disabled=True),
                     )
-            else:
-                sent_msg = await bot.send_message(
-                    chat_id=channel, text=channel_text,
-                    parse_mode="HTML",
-                    link_preview_options=LinkPreviewOptions(is_disabled=True),
-                )
-            logger.info(f"Published draft {draft.id} to {channel}")
-            if not success:
-                draft.published_to_channel = channel  # сохраняем первый канал
-                if sent_msg:
-                    draft.published_message_id = sent_msg.message_id
-                    draft.published_at = datetime.now(timezone.utc)
-            success = True
+            if not userbot_used:
+                logger.info(f"Published draft {draft.id} to {channel}")
+                if not success:
+                    draft.published_to_channel = channel  # сохраняем первый канал
+                    if sent_msg:
+                        draft.published_message_id = sent_msg.message_id
+                        draft.published_at = datetime.now(timezone.utc)
+                success = True
         except Exception as e:
             if "can't parse entities" in str(e).lower():
                 # HTML сломан несмотря на _fix_telegram_html — отправляем без разметки

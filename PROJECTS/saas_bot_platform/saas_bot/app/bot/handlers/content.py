@@ -1193,7 +1193,7 @@ def _build_post_display(draft: "PostDraft", sources_map: dict) -> str:  # type: 
     header_parts = []
     src = sources_map.get(draft.source_id) if draft.source_id else None
     if src:
-        header_parts.append(f"📡 <b>{_html.escape(src.name)}</b>")
+        header_parts.append(f"📡 Источник: <b>{_html.escape(src.name)}</b>")
         tch = _get_source_channels(src)
         if tch:
             header_parts.append(f"➡️ {', '.join(tch)}")
@@ -1378,7 +1378,7 @@ async def cb_queue_delete_all_confirm(
 
 @router.callback_query(F.data == "queue_delete_all:do")
 async def cb_queue_delete_all_do(
-    callback: CallbackQuery, session: AsyncSession, project: Project
+    callback: CallbackQuery, session: AsyncSession, project: Project, user: User
 ):
     await callback.answer()
     from sqlalchemy import update as _update
@@ -1389,16 +1389,20 @@ async def cb_queue_delete_all_do(
     )
     await session.commit()
     deleted = result.rowcount
+    from app.bot.handlers.common import get_menu_for_user
+    menu_kb = get_menu_for_user(user)
     try:
         await callback.message.edit_text(
             f"🗑 Удалено <b>{deleted}</b> постов из очереди.",
             parse_mode="HTML",
         )
     except Exception:
-        await callback.message.answer(
-            f"🗑 Удалено <b>{deleted}</b> постов из очереди.",
-            parse_mode="HTML",
-        )
+        pass
+    await callback.message.answer(
+        "📝 Очередь очищена. Возвращаю в меню.",
+        parse_mode="HTML",
+        reply_markup=menu_kb,
+    )
 
 
 @router.callback_query(F.data == "queue_delete_all:cancel")
@@ -2150,8 +2154,17 @@ async def cb_ai_regen(callback: CallbackQuery, session: AsyncSession, project: P
 # 📡 МОИ ИСТОЧНИКИ
 # ──────────────────────────────────────────────────────────────────────────────
 
+_SOURCES_PAGE_SIZE = 5
+
+
 @router.message(F.text.in_({"📡 Мои источники", "📡 My Sources"}))
 async def show_my_sources(message: Message, session: AsyncSession, user: User, project: Project):
+    await _show_sources_page(message, session, user, project, page=0)
+
+
+async def _show_sources_page(
+    message: Message, session: AsyncSession, user: User, project: Project, page: int = 0
+) -> None:
     lang = get_lang(user)
     if not _has_access(user):
         await message.answer(_no_access_msg(lang))
@@ -2169,17 +2182,30 @@ async def show_my_sources(message: Message, session: AsyncSession, user: User, p
         )
         return
 
+    total = len(sources)
     limits = PLAN_LIMITS[user.subscription_plan]
     status_emoji = {SourceStatus.ACTIVE: "✅", SourceStatus.PAUSED: "⏸", SourceStatus.ERROR: "❌"}
     can_assign = user.subscription_plan in (SubscriptionPlan.PRO, SubscriptionPlan.BUSINESS)
 
-    await message.answer(f"📡 <b>Источники ({len(sources)}/{limits['max_sources']}):</b>")
+    offset = page * _SOURCES_PAGE_SIZE
+    page_sources = sources[offset: offset + _SOURCES_PAGE_SIZE]
+    end = offset + len(page_sources)
 
-    for source in sources:
+    await message.answer(f"📡 <b>Источники ({total}/{limits['max_sources']}):</b>")
+
+    for source in page_sources:
         emoji = status_emoji.get(source.status, "•")
         collected = source.total_collected or 0
         tch = _get_source_channels(source)
         channel_text = ", ".join(tch) if tch else "📡 все каналы"
+
+        # Count pending posts from this source
+        pending_count = await session.scalar(
+            select(func.count(PostDraft.id)).where(
+                PostDraft.source_id == source.id,
+                PostDraft.status == PostStatus.PENDING_APPROVAL,
+            )
+        ) or 0
 
         buttons = []
         if can_assign:
@@ -2209,6 +2235,11 @@ async def show_my_sources(message: Message, session: AsyncSession, user: User, p
                 text="⏸ Приостановить",
                 callback_data=f"toggle_source:{source.id}",
             )])
+        # Кнопка очистки очереди источника
+        buttons.append([InlineKeyboardButton(
+            text=f"🗑 Очередь ({pending_count})",
+            callback_data=f"clear_src_queue:{source.id}"
+        )])
         buttons.append([InlineKeyboardButton(
             text="🗑 Удалить источник",
             callback_data=f"del_source:{source.id}"
@@ -2222,6 +2253,34 @@ async def show_my_sources(message: Message, session: AsyncSession, user: User, p
             f"➡️ Публикация: {_html.escape(channel_text)}",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         )
+
+    # Pagination buttons
+    if total > _SOURCES_PAGE_SIZE:
+        nav_buttons = []
+        if page > 0:
+            nav_buttons.append(InlineKeyboardButton(
+                text="◀️ Назад", callback_data=f"sources_page:{page - 1}"
+            ))
+        if end < total:
+            nav_buttons.append(InlineKeyboardButton(
+                text=f"Вперёд ▶️ ({total - end} ещё)", callback_data=f"sources_page:{page + 1}"
+            ))
+        if nav_buttons:
+            await message.answer(
+                f"<i>Страница {page + 1} / {((total - 1) // _SOURCES_PAGE_SIZE) + 1}</i>",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[nav_buttons]),
+            )
+
+
+@router.callback_query(F.data.startswith("sources_page:"))
+async def cb_sources_page(
+    callback: CallbackQuery, session: AsyncSession, user: User, project: Project
+):
+    await callback.answer()
+    assert callback.data
+    page = int(callback.data.split(":")[1])
+    assert isinstance(callback.message, Message)
+    await _show_sources_page(callback.message, session, user, project, page=page)
 
 
 @router.callback_query(F.data.startswith("del_source:"))
@@ -2243,6 +2302,34 @@ async def cb_delete_source(callback: CallbackQuery, session: AsyncSession, proje
     await callback.answer("🗑 Источник удалён", show_alert=True)
     try:
         await callback.message.edit_text(f"🗑 <b>{name}</b> — удалён")
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("clear_src_queue:"))
+async def cb_clear_src_queue(callback: CallbackQuery, session: AsyncSession, project: Project):
+    await callback.answer()
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    source_id = int(callback.data.split(":")[1])
+    result = await session.execute(
+        select(Source).where(Source.id == source_id, Source.project_id == project.id)
+    )
+    source = result.scalar_one_or_none()
+    if not source:
+        await callback.answer("Источник не найден", show_alert=True)
+        return
+    from sqlalchemy import update as _upd
+    upd_result = await session.execute(
+        _upd(PostDraft)
+        .where(PostDraft.source_id == source_id, PostDraft.status == PostStatus.PENDING_APPROVAL)
+        .values(status=PostStatus.REJECTED)
+    )
+    await session.commit()
+    deleted = upd_result.rowcount
+    await callback.answer(f"🗑 Удалено {deleted} постов из очереди", show_alert=True)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
         pass
 

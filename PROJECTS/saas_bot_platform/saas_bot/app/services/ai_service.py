@@ -141,26 +141,34 @@ async def rewrite_post(
         "Content-Type": "application/json",
     }
 
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                api_url,
-                json=payload,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=30),
-            ) as resp:
-                if resp.status != 200:
-                    err = await resp.text()
-                    logger.error(f"AI error {resp.status}: {err[:200]}")
-                    return None
-                data = await resp.json()
-                result = data["choices"][0]["message"]["content"].strip()
-                provider = "Groq" if user_groq_key else "OpenAI"
-                logger.info(f"AI [{style}] via {provider}: {_count_words(text)}w -> {_count_words(result)}w")
-                return result
-    except Exception as e:
-        logger.error(f"AI rewrite failed: {e}")
-        return None
+    import asyncio as _asyncio
+    last_error: Optional[Exception] = None
+    for attempt in range(3):
+        if attempt > 0:
+            await _asyncio.sleep(1)
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    api_url,
+                    json=payload,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=30),
+                ) as resp:
+                    if resp.status != 200:
+                        err = await resp.text()
+                        logger.error(f"AI error {resp.status} (attempt {attempt+1}/3): {err[:200]}")
+                        last_error = Exception(f"status {resp.status}")
+                        continue
+                    data = await resp.json()
+                    result = data["choices"][0]["message"]["content"].strip()
+                    provider = "Groq" if user_groq_key else "OpenAI"
+                    logger.info(f"AI [{style}] via {provider}: {_count_words(text)}w -> {_count_words(result)}w")
+                    return result
+        except Exception as e:
+            logger.error(f"AI rewrite failed (attempt {attempt+1}/3): {e}")
+            last_error = e
+    logger.error(f"AI rewrite gave up after 3 attempts. Last error: {last_error}")
+    return None
 
 
 async def summarize_post(text: str, user_groq_key: Optional[str] = None) -> Optional[str]:

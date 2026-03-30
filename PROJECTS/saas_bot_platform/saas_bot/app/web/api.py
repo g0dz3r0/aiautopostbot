@@ -36,6 +36,22 @@ router = APIRouter(prefix="/api")
 log = logging.getLogger(__name__)
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# HEALTH CHECK (public, no auth)
+# ──────────────────────────────────────────────────────────────────────────────
+
+health_router = APIRouter()
+
+
+@health_router.get("/health")
+async def health_check():
+    return {
+        "status": "ok",
+        "bot": "running",
+        "timestamp": datetime.utcnow().isoformat() + "Z",
+    }
+
+
 async def get_db():
     async with AsyncSessionFactory() as session:
         yield session

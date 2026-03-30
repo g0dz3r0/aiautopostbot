@@ -109,7 +109,8 @@ def _is_safe_url(url: str) -> bool:
 
 def _strip_html(text: str) -> str:
     """Strip HTML tags for hashing/comparison purposes."""
-    return BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
+    import io
+    return BeautifulSoup(io.StringIO(text), "html.parser").get_text(" ", strip=True)
 
 
 def _text_hash(text: str) -> str:
@@ -278,7 +279,8 @@ def clean_post(text: str, source_name: str = "", footer_template: str = "") -> s
             continue
 
         # Strip HTML tags for keyword matching so tags don't interfere
-        plain = BeautifulSoup(stripped, "html.parser").get_text(" ", strip=True)
+        import io as _io
+        plain = BeautifulSoup(_io.StringIO(stripped), "html.parser").get_text(" ", strip=True)
         low = plain.lower()
         is_ad = False
 
