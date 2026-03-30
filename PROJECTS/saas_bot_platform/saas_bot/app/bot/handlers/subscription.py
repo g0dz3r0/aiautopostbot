@@ -117,19 +117,22 @@ def profile_text(user: User) -> str:
 def kb_profile(user: User) -> InlineKeyboardMarkup:
     lang = get_lang(user)
     groq_btn_text = "🔑 Удалить Groq ключ" if getattr(user, "groq_api_key", None) else "🔑 Добавить Groq ключ"
-    ub_enabled = getattr(user, "userbot_enabled", False)
-    ub_session = getattr(user, "userbot_session", None)
-    if ub_session and ub_enabled:
-        ub_btn_text = "🤖 Юзербот ✅ (отключить)"
-    elif ub_session:
-        ub_btn_text = "🤖 Юзербот (включить)"
-    else:
-        ub_btn_text = "🤖 Юзербот (настроить)"
     rows = [
         [InlineKeyboardButton(text=t("btn_buy_plan", lang), callback_data="sub_plans")],
         [InlineKeyboardButton(text=groq_btn_text, callback_data="profile_groq_key")],
-        [InlineKeyboardButton(text=ub_btn_text, callback_data="profile_userbot")],
     ]
+    if user.role == UserRole.SUPER_ADMIN:
+        ub_enabled = getattr(user, "userbot_enabled", False)
+        ub_session = getattr(user, "userbot_session", None)
+        if ub_session and ub_enabled:
+            ub_btn_text = "🤖 Юзербот ✅ (отключить)"
+        elif ub_session:
+            ub_btn_text = "🤖 Юзербот (включить)"
+        else:
+            ub_btn_text = "🤖 Юзербот (настроить)"
+        rows.append([InlineKeyboardButton(text=ub_btn_text, callback_data="profile_userbot")])
+    else:
+        rows.append([InlineKeyboardButton(text="🤖 Юзербот — недоступно", callback_data="userbot_unavailable")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -645,6 +648,11 @@ async def cb_profile_userbot(callback: CallbackQuery, session: AsyncSession, use
     )
     await state.set_state(UserbotState.waiting_phone)
     await callback.answer()
+
+
+@router.callback_query(F.data == "userbot_unavailable")
+async def cb_userbot_unavailable(callback: CallbackQuery):
+    await callback.answer("🤖 Юзербот доступен только администраторам", show_alert=True)
 
 
 @router.callback_query(F.data == "userbot_cancel")
