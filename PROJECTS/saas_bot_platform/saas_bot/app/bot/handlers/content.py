@@ -1349,7 +1349,6 @@ async def _show_queue_page(
 async def cb_queue_delete_all_confirm(
     callback: CallbackQuery, session: AsyncSession, project: Project
 ):
-    assert isinstance(callback.message, Message)
     await callback.answer()
     total = await session.scalar(
         select(func.count(PostDraft.id)).where(
@@ -1357,23 +1356,30 @@ async def cb_queue_delete_all_confirm(
         )
     ) or 0
     if total == 0:
-        await callback.message.edit_text("📝 Очередь уже пуста.")
+        await callback.message.answer("📝 Очередь уже пуста.")
         return
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text=f"✅ Да, удалить все {total} постов", callback_data="queue_delete_all:do"),
         InlineKeyboardButton(text="❌ Отмена", callback_data="queue_delete_all:cancel"),
     ]])
-    await callback.message.edit_text(
-        f"⚠️ Удалить все <b>{total}</b> постов из очереди?\n\nЭто действие нельзя отменить.",
-        reply_markup=kb,
-    )
+    try:
+        await callback.message.edit_text(
+            f"⚠️ Удалить все <b>{total}</b> постов из очереди?\n\nЭто действие нельзя отменить.",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+    except Exception:
+        await callback.message.answer(
+            f"⚠️ Удалить все <b>{total}</b> постов из очереди?\n\nЭто действие нельзя отменить.",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
 
 
 @router.callback_query(F.data == "queue_delete_all:do")
 async def cb_queue_delete_all_do(
     callback: CallbackQuery, session: AsyncSession, project: Project
 ):
-    assert isinstance(callback.message, Message)
     await callback.answer()
     from sqlalchemy import update as _update
     result = await session.execute(
@@ -1383,14 +1389,25 @@ async def cb_queue_delete_all_do(
     )
     await session.commit()
     deleted = result.rowcount
-    await callback.message.edit_text(f"🗑 Удалено <b>{deleted}</b> постов из очереди.")
+    try:
+        await callback.message.edit_text(
+            f"🗑 Удалено <b>{deleted}</b> постов из очереди.",
+            parse_mode="HTML",
+        )
+    except Exception:
+        await callback.message.answer(
+            f"🗑 Удалено <b>{deleted}</b> постов из очереди.",
+            parse_mode="HTML",
+        )
 
 
 @router.callback_query(F.data == "queue_delete_all:cancel")
 async def cb_queue_delete_all_cancel(callback: CallbackQuery):
-    assert isinstance(callback.message, Message)
     await callback.answer()
-    await callback.message.edit_text("❌ Отмена. Посты не удалены.")
+    try:
+        await callback.message.edit_text("❌ Отмена. Посты не удалены.")
+    except Exception:
+        await callback.message.answer("❌ Отмена. Посты не удалены.")
 
 
 @router.callback_query(F.data.startswith("queue_page:"))
