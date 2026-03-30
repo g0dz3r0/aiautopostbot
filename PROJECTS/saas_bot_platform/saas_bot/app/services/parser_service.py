@@ -233,6 +233,21 @@ def _detect_language(text: str) -> str:
 
 
 
+_VOTE_LINE_RE = re.compile(
+    r"(?m)^[ \t]*(?:"
+    r"[\U0001F000-\U0001FFFF\U0001F900-\U0001F9FF\U0001FA00-\U0001FAFF"
+    r"\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF]|\u2764\uFE0F?"
+    r")[\uFE0F\u20E3]?[ \t]*[-\u2013\u2014][ \t]*.{1,100}$\n?",
+)
+
+
+def _strip_vote_lines(text: str) -> str:
+    """Удаляет строки-голосовалки: '❤️ - да', '⭐️ - купить звёзды' и т.п."""
+    result = _VOTE_LINE_RE.sub("", text)
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result.strip()
+
+
 def _join_word_by_word(text: str) -> str:
     """Если пост — word-by-word reveal (большинство строк очень короткие), склеивает всё в нормальный текст.
     Короткие строки ≤ 20 символов составляют ≥ 60% — признак пословного форматирования."""
@@ -366,14 +381,11 @@ def clean_post(text: str, source_name: str = "", footer_template: str = "") -> s
 
     # Убираем многострочные vote-блоки (emoji на одной строке, "- вариант" на следующей)
     result = re.sub(
-        r'(?m)^[ \t]*(?:[\U0001F000-\U0001FFFF\U0001F900-\U0001F9FF\U0001FA00-\U0001FAFF\u2600-\u27BF\u2300-\u23FF]|\u2764\uFE0F?)[ \t]*\n[ \t]*[-\u2013\u2014]\s*[^\n]*\n?',
+        r'(?m)^[ \t]*(?:[\U0001F000-\U0001FFFF\U0001F900-\U0001F9FF\U0001FA00-\U0001FAFF\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF]|\u2764\uFE0F?)[\uFE0F\u20E3]?[ \t]*\n[ \t]*[-\u2013\u2014]\s*[^\n]*\n?',
         '', result
     )
-    # Убираем строки-голосовалки на одной строке: «❤️ - да», «👎 - нет» и т.п.
-    result = re.sub(
-        r"(?m)^(?:[\U0001F000-\U0001FFFF]|[\u2600-\u27BF]|[\u2300-\u23FF]|\u2764\uFE0F?)\s*[-\u2013\u2014]\s*.{1,80}$\n?",
-        "", result
-    )
+    # Убираем строки-голосовалки на одной строке: «❤️ - да», «⭐️ - купить» и т.п.
+    result = _VOTE_LINE_RE.sub("", result)
     result = re.sub(r"\n{3,}", "\n\n", result)
 
     # Финальная зачистка: убираем любые оставшиеся <a> ссылки на t.me и tg:// (футер канала-источника)
@@ -688,6 +700,12 @@ async def parse_source(
             for kw in keyword_blacklist:
                 base_text = _re.sub(_re.escape(kw), "", base_text, flags=_re.IGNORECASE)
             base_text = _re.sub(r"[ \t]{2,}", " ", base_text).strip()
+
+        # Убираем строки-голосовалки/кнопки ДО отправки в AI
+        base_text = _strip_vote_lines(base_text)
+        if not base_text or len(base_text.split()) < _MIN_WORDS:
+            log.debug(f"Source {source.name}: skipped — only poll/button lines")
+            continue
 
         # Определяем язык оригинала
         lang = _detect_language(base_text)
