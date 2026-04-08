@@ -1292,8 +1292,9 @@ async def _show_queue_page(
     await message.answer(header_msg, reply_markup=header_kb)
 
     lang = get_lang(user)
+    from app.services.publisher_service import sanitize_html as _sanitize_html
     for draft in drafts:
-        display_text = _build_post_display(draft, sources_map)
+        display_text = _sanitize_html(_build_post_display(draft, sources_map))
         has_media = bool(draft.media_url or draft.custom_media)
         kb = kb_moderation(draft.id, has_media=has_media, lang=lang)
 
@@ -1308,7 +1309,7 @@ async def _show_queue_page(
                 except Exception:
                     from bs4 import BeautifulSoup as _BS2
                     plain = _BS2(display_text, "html.parser").get_text("\n", strip=True)
-                    await message.answer(plain[:4096], reply_markup=kb)
+                    await message.answer(plain[:4096], reply_markup=kb, parse_mode=None)
         else:
             try:
                 await message.answer(display_text, reply_markup=kb)
@@ -1316,7 +1317,7 @@ async def _show_queue_page(
                 # HTML malformed — fallback to plain text
                 from bs4 import BeautifulSoup as _BS
                 plain = _BS(display_text, "html.parser").get_text("\n", strip=True)
-                await message.answer(plain[:4096], reply_markup=kb)
+                await message.answer(plain[:4096], reply_markup=kb, parse_mode=None)
 
     # Пагинация — кнопка «Ещё» после последнего поста если есть больше
     if end < total:
