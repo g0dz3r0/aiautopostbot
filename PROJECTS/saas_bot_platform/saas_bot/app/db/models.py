@@ -234,6 +234,7 @@ class Project(Base):
     telegram_channel_id : Mapped[Optional[str]] = mapped_column(String(255))
     channel_footers     : Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON: {"@ch": "footer text"}
     channel_watermarks  : Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON: {"@ch": "watermark"}
+    channel_buttons     : Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON: {"@ch": [{"text":"Чат","url":"https://..."}]}
     photo_crop_bottom   : Mapped[int]           = mapped_column(Integer, default=0)   # % обрезки снизу (0-30)
     post_schedule       : Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON: ["09:00","14:00","19:00"]
     schedule_utc_offset : Mapped[int]           = mapped_column(Integer, default=3)   # UTC offset (default +3 Moscow)

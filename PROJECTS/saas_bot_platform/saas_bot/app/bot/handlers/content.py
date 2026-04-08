@@ -167,6 +167,9 @@ class AddSourceState(StatesGroup):
 class EditFooterState(StatesGroup):
     waiting_footer = State()  # ждём текст нового футера
 
+class EditButtonsState(StatesGroup):
+    waiting_button = State()  # ждём "Текст | URL" для новой кнопки
+
 class SettingsState(StatesGroup):
     waiting_schedule = State()
     waiting_blacklist = State()
@@ -277,6 +280,7 @@ async def show_channels(message: Message, session: AsyncSession, user: User, pro
         buttons.append([InlineKeyboardButton(text=t("btn_delete_channel", lang), callback_data="channel:delete")])
         buttons.append([InlineKeyboardButton(text=t("btn_configure_footers", lang), callback_data="channel:footers")])
         buttons.append([InlineKeyboardButton(text=t("btn_watermarks", lang), callback_data="channel:watermarks")])
+        buttons.append([InlineKeyboardButton(text="🔘 Кнопки под постом", callback_data="channel:buttons")])
 
     kb = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
     await message.answer(text, reply_markup=kb)
@@ -611,6 +615,285 @@ async def process_watermark_text(message: Message, state: FSMContext, session: A
             f"✅ Водяной знак для <b>{ch}</b>: <b>{text}</b>\n\n"
             f"Будет добавляться на все фото при публикации в этот канал."
         )
+
+
+@router.callback_query(F.data == "channel:buttons")
+async def cb_channel_buttons(callback: CallbackQuery, project: Project):
+    assert isinstance(callback.message, Message)
+    import json as _j
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = _j.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    if not channels:
+        await callback.answer("Нет каналов", show_alert=True)
+        return
+
+    buttons_map: dict = {}
+    if project.channel_buttons:
+        try:
+            buttons_map = _j.loads(project.channel_buttons)
+        except Exception:
+            pass
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"{'🔘' if buttons_map.get(ch) else '➕'} {ch} ({len(buttons_map.get(ch, []))} кн.)",
+            callback_data=f"edit_buttons:{i}"
+        )]
+        for i, ch in enumerate(channels)
+    ])
+    await callback.answer()
+    await callback.message.answer(
+        "🔘 <b>Кнопки под постом</b>\n\n"
+        "Выбери канал чтобы настроить кнопки.\n"
+        "Кнопки отображаются под каждым постом в канале.\n\n"
+        "<b>Примеры кнопок:</b> Чат, Купить ⭐, Сайт, Реклама",
+        reply_markup=kb,
+    )
+
+
+def _buttons_manage_kb(ch_idx: int, btns: list) -> InlineKeyboardMarkup:
+    """Клавиатура управления кнопками канала."""
+    rows = []
+    for i, btn in enumerate(btns):
+        label = f"❌ {btn.get('text', '?')}"
+        rows.append([InlineKeyboardButton(text=label, callback_data=f"del_btn:{ch_idx}:{i}")])
+    rows.append([InlineKeyboardButton(text="➕ Добавить кнопку", callback_data=f"add_btn:{ch_idx}")])
+    if btns:
+        rows.append([InlineKeyboardButton(text="🗑 Удалить все", callback_data=f"clear_btns:{ch_idx}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith("edit_buttons:"))
+async def cb_edit_buttons(callback: CallbackQuery, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    import json as _j
+    idx = int(callback.data.split(":")[1])
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = _j.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    if idx >= len(channels):
+        await callback.answer("Канал не найден", show_alert=True)
+        return
+
+    ch = channels[idx]
+    buttons_map: dict = {}
+    if project.channel_buttons:
+        try:
+            buttons_map = _j.loads(project.channel_buttons)
+        except Exception:
+            pass
+
+    btns = buttons_map.get(ch, [])
+    btns_text = ""
+    if btns:
+        btns_text = "\n\n<b>Текущие кнопки:</b>\n" + "\n".join(
+            f"• {b.get('text','?')} → {b.get('url','?')}" for b in btns
+        )
+    else:
+        btns_text = "\n\n<i>Кнопок пока нет</i>"
+
+    await callback.answer()
+    await callback.message.answer(
+        f"🔘 <b>Кнопки для {_html.escape(ch)}</b>{btns_text}\n\n"
+        f"Нажми ❌ на кнопку чтобы удалить её.\n"
+        f"Нажми <b>➕ Добавить кнопку</b> чтобы добавить новую.",
+        reply_markup=_buttons_manage_kb(idx, btns),
+    )
+
+
+@router.callback_query(F.data.startswith("add_btn:"))
+async def cb_add_btn(callback: CallbackQuery, state: FSMContext, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    import json as _j
+    idx = int(callback.data.split(":")[1])
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = _j.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    if idx >= len(channels):
+        await callback.answer("Канал не найден", show_alert=True)
+        return
+
+    ch = channels[idx]
+    await state.update_data(buttons_channel=ch, buttons_ch_idx=idx)
+    await state.set_state(EditButtonsState.waiting_button)
+    await callback.answer()
+    await callback.message.answer(
+        f"➕ <b>Новая кнопка для {_html.escape(ch)}</b>\n\n"
+        f"Отправь в формате:\n"
+        f"<code>Текст кнопки | https://ссылка</code>\n\n"
+        f"<b>Примеры:</b>\n"
+        f"<code>💬 Чат | https://t.me/mychat</code>\n"
+        f"<code>⭐ Купить звёзды | https://t.me/stars</code>\n"
+        f"<code>🌐 Наш сайт | https://example.com</code>\n\n"
+        f"/cancel — отмена."
+    )
+
+
+@router.message(EditButtonsState.waiting_button, F.text)
+async def process_button_text(message: Message, state: FSMContext, session: AsyncSession, project: Project):
+    import json as _j
+    text = (message.text or "").strip()
+    if text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+
+    if "|" not in text:
+        await message.answer(
+            "⚠️ Неверный формат. Используй:\n"
+            "<code>Текст кнопки | https://ссылка</code>"
+        )
+        return
+
+    parts = text.split("|", 1)
+    btn_text = parts[0].strip()
+    btn_url = parts[1].strip()
+
+    if not btn_text:
+        await message.answer("⚠️ Текст кнопки не может быть пустым.")
+        return
+    if not btn_url.startswith("http"):
+        await message.answer("⚠️ Ссылка должна начинаться с http:// или https://")
+        return
+    if len(btn_text) > 64:
+        await message.answer("⚠️ Текст кнопки слишком длинный (макс. 64 символа).")
+        return
+
+    data = await state.get_data()
+    ch = data.get("buttons_channel", "")
+    ch_idx = data.get("buttons_ch_idx", 0)
+
+    buttons_map: dict = {}
+    if project.channel_buttons:
+        try:
+            buttons_map = _j.loads(project.channel_buttons)
+        except Exception:
+            pass
+
+    btns = buttons_map.get(ch, [])
+    if len(btns) >= 8:
+        await message.answer("⚠️ Максимум 8 кнопок на канал.")
+        await state.clear()
+        return
+
+    btns.append({"text": btn_text, "url": btn_url})
+    buttons_map[ch] = btns
+    project.channel_buttons = _j.dumps(buttons_map, ensure_ascii=False)
+    await session.commit()
+    await state.clear()
+
+    await message.answer(
+        f"✅ Кнопка добавлена!\n\n"
+        f"<b>{_html.escape(btn_text)}</b> → {_html.escape(btn_url)}\n\n"
+        f"Теперь она будет появляться под каждым постом в <b>{_html.escape(ch)}</b>.",
+        reply_markup=_buttons_manage_kb(ch_idx, btns),
+    )
+
+
+@router.callback_query(F.data.startswith("del_btn:"))
+async def cb_del_btn(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    import json as _j
+    parts = callback.data.split(":")
+    ch_idx = int(parts[1])
+    btn_idx = int(parts[2])
+
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = _j.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    if ch_idx >= len(channels):
+        await callback.answer("Канал не найден", show_alert=True)
+        return
+
+    ch = channels[ch_idx]
+    buttons_map: dict = {}
+    if project.channel_buttons:
+        try:
+            buttons_map = _j.loads(project.channel_buttons)
+        except Exception:
+            pass
+
+    btns = buttons_map.get(ch, [])
+    if btn_idx < len(btns):
+        removed = btns.pop(btn_idx)
+        buttons_map[ch] = btns
+        project.channel_buttons = _j.dumps(buttons_map, ensure_ascii=False) if any(buttons_map.values()) else None
+        await session.commit()
+        await callback.answer(f"❌ Кнопка '{removed.get('text','')}' удалена")
+    else:
+        await callback.answer("Кнопка не найдена", show_alert=True)
+        return
+
+    try:
+        await callback.message.edit_reply_markup(reply_markup=_buttons_manage_kb(ch_idx, btns))
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("clear_btns:"))
+async def cb_clear_btns(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    import json as _j
+    ch_idx = int(callback.data.split(":")[1])
+
+    channels = []
+    if project.telegram_channel_id:
+        try:
+            channels = _j.loads(project.telegram_channel_id)
+            if isinstance(channels, str):
+                channels = [channels]
+        except Exception:
+            channels = [project.telegram_channel_id]
+
+    if ch_idx >= len(channels):
+        await callback.answer("Канал не найден", show_alert=True)
+        return
+
+    ch = channels[ch_idx]
+    buttons_map: dict = {}
+    if project.channel_buttons:
+        try:
+            buttons_map = _j.loads(project.channel_buttons)
+        except Exception:
+            pass
+
+    buttons_map.pop(ch, None)
+    project.channel_buttons = _j.dumps(buttons_map, ensure_ascii=False) if buttons_map else None
+    await session.commit()
+    await callback.answer("🗑 Все кнопки удалены")
+    try:
+        await callback.message.edit_reply_markup(reply_markup=_buttons_manage_kb(ch_idx, []))
+    except Exception:
+        pass
 
 
 @router.callback_query(F.data.startswith("edit_footer:"))

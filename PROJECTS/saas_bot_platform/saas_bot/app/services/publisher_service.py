@@ -7,7 +7,7 @@ from typing import Optional
 
 import aiohttp
 from aiogram import Bot
-from aiogram.types import BufferedInputFile, LinkPreviewOptions
+from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -231,6 +231,14 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
         except Exception:
             pass
 
+    # Загружаем inline-кнопки каналов
+    channel_buttons: dict = {}
+    if project.channel_buttons:
+        try:
+            channel_buttons = _wj.loads(project.channel_buttons)
+        except Exception:
+            pass
+
     success = False
     for channel in channels:
         try:
@@ -278,6 +286,23 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
                 channel_text = sanitize_html(f"{base_clean}\n\n{channel_footer}")
             else:
                 channel_text = sanitize_html(text)
+
+            # Строим inline-кнопки под пост
+            post_reply_markup: Optional[InlineKeyboardMarkup] = None
+            btns = channel_buttons.get(channel, [])
+            if btns and isinstance(btns, list):
+                rows = []
+                row: list[InlineKeyboardButton] = []
+                for btn in btns:
+                    if isinstance(btn, dict) and btn.get("text") and btn.get("url"):
+                        row.append(InlineKeyboardButton(text=btn["text"], url=btn["url"]))
+                        if len(row) == 2:
+                            rows.append(row)
+                            row = []
+                if row:
+                    rows.append(row)
+                if rows:
+                    post_reply_markup = InlineKeyboardMarkup(inline_keyboard=rows)
 
             # Готовим медиа с per-channel watermark
             media_input: BufferedInputFile | str | None = None
@@ -330,17 +355,20 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
                         if media_type == "video":
                             sent_msg = await bot.send_video(
                                 chat_id=channel, video=media_input,
-                                caption=channel_text, parse_mode="HTML"
+                                caption=channel_text, parse_mode="HTML",
+                                reply_markup=post_reply_markup,
                             )
                         elif media_type == "animation":
                             sent_msg = await bot.send_animation(
                                 chat_id=channel, animation=media_input,
-                                caption=channel_text, parse_mode="HTML"
+                                caption=channel_text, parse_mode="HTML",
+                                reply_markup=post_reply_markup,
                             )
                         else:
                             sent_msg = await bot.send_photo(
                                 chat_id=channel, photo=media_input,
-                                caption=channel_text, parse_mode="HTML"
+                                caption=channel_text, parse_mode="HTML",
+                                reply_markup=post_reply_markup,
                             )
                     except Exception as media_err:
                         logger.error(f"Media send failed ({channel}): {media_err}, fallback to text")
@@ -348,12 +376,14 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
                             chat_id=channel, text=channel_text,
                             parse_mode="HTML",
                             link_preview_options=LinkPreviewOptions(is_disabled=True),
+                            reply_markup=post_reply_markup,
                         )
                 else:
                     sent_msg = await bot.send_message(
                         chat_id=channel, text=channel_text,
                         parse_mode="HTML",
                         link_preview_options=LinkPreviewOptions(is_disabled=True),
+                        reply_markup=post_reply_markup,
                     )
             if not userbot_used:
                 logger.info(f"Published draft {draft.id} to {channel}")
@@ -372,6 +402,7 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
                     sent_msg = await bot.send_message(
                         chat_id=channel, text=plain_text,
                         link_preview_options=LinkPreviewOptions(is_disabled=True),
+                        reply_markup=post_reply_markup,
                     )
                     logger.warning(f"Published draft {draft.id} to {channel} as plain text (HTML was broken)")
                     if not success:
