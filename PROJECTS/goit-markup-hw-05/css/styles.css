@@ -692,7 +692,7 @@ body {
     fill: #4d5ae5;
 }
 
-.modal-field:has(.modal-textarea) {
+.modal-field-comment {
     margin-bottom: 16px;
 }
 
