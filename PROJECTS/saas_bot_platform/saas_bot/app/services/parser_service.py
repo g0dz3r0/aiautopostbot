@@ -961,5 +961,16 @@ async def initial_parse_source(source_id: int, session_factory: async_sessionmak
         source = result.scalar_one_or_none()
         if not source:
             return 0
+
+        # Load user's Groq API key so AI rewriting works during initial parse
+        user_groq_key: Optional[str] = None
+        proj_result = await db_session.execute(select(Project).where(Project.id == source.project_id))
+        proj = proj_result.scalar_one_or_none()
+        if proj:
+            user_result = await db_session.execute(select(User).where(User.id == proj.user_id))
+            proj_user = user_result.scalar_one_or_none()
+            if proj_user:
+                user_groq_key = proj_user.groq_api_key or None
+
         async with aiohttp.ClientSession() as http_session:
-            return await parse_source(db_session, source, http_session, is_initial=True)
+            return await parse_source(db_session, source, http_session, is_initial=True, user_groq_key=user_groq_key)

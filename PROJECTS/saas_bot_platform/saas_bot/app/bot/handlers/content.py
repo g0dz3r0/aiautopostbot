@@ -853,6 +853,7 @@ async def process_source_link(message: Message, state: FSMContext, session: Asyn
     # Добавляем все источники
     added, skipped = 0, 0
     added_names = []
+    source_ids_to_parse: list[int] = []
     from app.db.session import async_session_factory
     from app.services.parser_service import initial_parse_source
 
@@ -877,16 +878,17 @@ async def process_source_link(message: Message, state: FSMContext, session: Asyn
         session.add(source)
         await session.flush()
         added_names.append(name)
-        source_id = source.id
-
-        # Запускаем парсинг в фоне
-        async def _parse(sid=source_id):
-            await initial_parse_source(sid, async_session_factory)
-        asyncio.create_task(_parse())
+        source_ids_to_parse.append(source.id)
         added += 1
 
     await session.commit()
     await state.clear()
+
+    # Запускаем парсинг после коммита — источники уже видны в БД
+    for sid in source_ids_to_parse:
+        async def _parse(s=sid):
+            await initial_parse_source(s, async_session_factory)
+        asyncio.create_task(_parse())
 
     skip_text = f", {skipped} уже были" if skipped else ""
     invalid_text = f"\n⚠️ Не распознаны: {', '.join(invalid)}" if invalid else ""
@@ -1238,19 +1240,6 @@ async def _show_queue_page(
 ) -> None:
     if not _has_access(user):
         await message.answer(_no_access_msg(get_lang(user)))
-        return
-
-    if not getattr(user, "groq_api_key", None) and user.role != UserRole.SUPER_ADMIN:
-        lang = get_lang(user)
-        await message.answer(
-            "🔑 <b>Groq API ключ не привязан</b>\n\n"
-            "Для работы бота необходим Groq API ключ.\n"
-            "Получи бесплатный ключ на <b>console.groq.com</b> и добавь его в 👤 Профиль → Groq API Key."
-            if lang == "ru" else
-            "🔑 <b>Groq API key not connected</b>\n\n"
-            "A Groq API key is required to use the bot.\n"
-            "Get a free key at <b>console.groq.com</b> and add it in 👤 Profile → Groq API Key."
-        )
         return
 
     # Общее количество постов в очереди
