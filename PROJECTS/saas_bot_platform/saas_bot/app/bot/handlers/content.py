@@ -1581,11 +1581,22 @@ async def _show_queue_page(
         has_media = bool(draft.media_url or draft.custom_media)
         kb = kb_moderation(draft.id, has_media=has_media, lang=lang)
 
-        if draft.custom_media:
+        media_src = draft.custom_media or draft.media_url
+        mtype = draft.media_type or "photo"
+        if media_src:
             try:
-                await message.answer_photo(
-                    photo=draft.custom_media, caption=display_text[:1024], reply_markup=kb
-                )
+                if mtype == "video":
+                    await message.answer_video(
+                        video=media_src, caption=display_text[:1024], reply_markup=kb
+                    )
+                elif mtype == "animation":
+                    await message.answer_animation(
+                        animation=media_src, caption=display_text[:1024], reply_markup=kb
+                    )
+                else:
+                    await message.answer_photo(
+                        photo=media_src, caption=display_text[:1024], reply_markup=kb
+                    )
             except Exception:
                 try:
                     await message.answer(display_text, reply_markup=kb)
@@ -2214,11 +2225,10 @@ async def cb_preview(callback: CallbackQuery, session: AsyncSession, project: Pr
     media_type = draft.media_type or "photo"
     media_input = None
     if media_source:
-        raw_bytes = None
-        if media_source.startswith("http"):
-            raw_bytes = await _download_media(media_source)
-        else:
+        if not media_source.startswith("http"):
+            # file_id — для фото применяем watermark, для видео/анимации используем напрямую
             if media_type == "photo":
+                raw_bytes = None
                 try:
                     tg_file = await callback.bot.get_file(media_source)
                     if tg_file.file_path:
@@ -2227,22 +2237,34 @@ async def cb_preview(callback: CallbackQuery, session: AsyncSession, project: Pr
                             raw_bytes = buf.read()  # type: ignore[union-attr]
                 except Exception:
                     pass
-        if raw_bytes:
-            if media_type == "photo":
-                processed = process_image(
-                    raw_bytes,
-                    watermark_text=wm,
-                    crop_bottom_percent=getattr(project, "photo_crop_bottom", 0) or 0,
-                )
-                media_input = BufferedInputFile(processed, filename="preview.jpg")
-            elif media_type == "animation":
-                media_input = BufferedInputFile(raw_bytes, filename="preview.gif")
+                if raw_bytes:
+                    processed = process_image(
+                        raw_bytes,
+                        watermark_text=wm,
+                        crop_bottom_percent=getattr(project, "photo_crop_bottom", 0) or 0,
+                    )
+                    media_input = BufferedInputFile(processed, filename="preview.jpg")
+                else:
+                    media_input = media_source  # fallback: без watermark
             else:
-                media_input = BufferedInputFile(raw_bytes, filename="preview.mp4")
-        elif not media_source.startswith("http"):
-            media_input = media_source  # fallback file_id без watermark
+                # video/animation file_id — отправляем напрямую
+                media_input = media_source
         else:
-            media_input = media_source  # fallback: отправляем по URL напрямую
+            # URL из источника — для фото скачиваем (watermark), для видео/анимации по URL напрямую
+            if media_type == "photo":
+                raw_bytes = await _download_media(media_source)
+                if raw_bytes:
+                    processed = process_image(
+                        raw_bytes,
+                        watermark_text=wm,
+                        crop_bottom_percent=getattr(project, "photo_crop_bottom", 0) or 0,
+                    )
+                    media_input = BufferedInputFile(processed, filename="preview.jpg")
+                else:
+                    media_input = media_source  # fallback: по URL напрямую
+            else:
+                # video/animation по URL — не скачиваем (большой файл), Telegram сам подтянет
+                media_input = media_source
 
     # Telegram лимит caption = 1024 символа; overflow шлём отдельным сообщением
     caption = text[:1024]
@@ -2268,7 +2290,8 @@ async def cb_preview(callback: CallbackQuery, session: AsyncSession, project: Pr
                     link_preview_options=LinkPreviewOptions(is_disabled=True),
                 )
         except Exception:
-            # Media failed — send text-only with HTML formatting
+            # Media failed — notify user and send text-only
+            await callback.message.answer("⚠️ <i>Медиа не удалось загрузить, показан только текст.</i>", parse_mode="HTML")
             try:
                 await callback.message.answer(
                     text, parse_mode="HTML",
