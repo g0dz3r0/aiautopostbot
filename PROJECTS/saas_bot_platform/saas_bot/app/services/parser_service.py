@@ -816,6 +816,90 @@ async def parse_source(
     return new_count
 
 
+async def _refetch_post_media(
+    http_session: aiohttp.ClientSession,
+    source_post_id: str,
+) -> tuple[str | None, str | None]:
+    """Скрапит конкретный пост через embed URL чтобы получить свежий CDN URL медиа.
+    source_post_id формат: 'channelname/123'
+    Возвращает (media_url, media_type) или (None, None)."""
+    try:
+        if not source_post_id or "/" not in source_post_id:
+            return None, None
+        channel, post_num = source_post_id.rsplit("/", 1)
+        if not channel or not post_num.isdigit():
+            return None, None
+        embed_url = f"https://t.me/{channel}/{post_num}?embed=1&single=1"
+        async with http_session.get(
+            embed_url,
+            timeout=aiohttp.ClientTimeout(total=15),
+            headers={"User-Agent": "Mozilla/5.0 (compatible; TelegramBot)"},
+        ) as resp:
+            if resp.status != 200:
+                return None, None
+            html = await resp.text()
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(html, "html.parser")
+        # Фото
+        photo_div = soup.find("a", class_="tgme_widget_message_photo_wrap")
+        if photo_div:
+            style = photo_div.get("style", "")
+            m = re.search(r"url\(['\"]?(https?://[^'\")\s]+)['\"]?\)", style)
+            if m:
+                return m.group(1), "photo"
+        # Видео/анимация
+        video_wrap = soup.find("div", class_="tgme_widget_message_video_wrap")
+        video_tag = video_wrap.find("video") if video_wrap else soup.find("video")
+        if video_tag and video_tag.get("src"):
+            mtype = "animation" if video_tag.has_attr("loop") else "video"
+            return video_tag["src"], mtype
+    except Exception:
+        pass
+    return None, None
+
+
+async def _upload_media_to_tg(
+    bot,
+    user_tg_id: int,
+    data: bytes,
+    mtype: str,
+) -> str | None:
+    """Загружает байты в Telegram, возвращает file_id. Сразу удаляет сообщение из чата."""
+    from aiogram.types import BufferedInputFile
+    sent = None
+    try:
+        if mtype == "video":
+            sent = await bot.send_video(
+                chat_id=user_tg_id,
+                video=BufferedInputFile(data, filename="media.mp4"),
+                disable_notification=True,
+            )
+            file_id = sent.video.file_id if sent and sent.video else None
+        elif mtype == "animation":
+            sent = await bot.send_animation(
+                chat_id=user_tg_id,
+                animation=BufferedInputFile(data, filename="media.mp4"),
+                disable_notification=True,
+            )
+            file_id = sent.animation.file_id if sent and sent.animation else None
+        else:
+            sent = await bot.send_photo(
+                chat_id=user_tg_id,
+                photo=BufferedInputFile(data, filename="media.jpg"),
+                disable_notification=True,
+            )
+            file_id = sent.photo[-1].file_id if sent and sent.photo else None
+        return file_id
+    except Exception:
+        return None
+    finally:
+        if sent:
+            try:
+                await bot.delete_message(chat_id=user_tg_id, message_id=sent.message_id)
+            except Exception:
+                pass
+
+
 async def _cache_draft_media(
     db_session: AsyncSession,
     bot,
@@ -824,10 +908,8 @@ async def _cache_draft_media(
     http_session: aiohttp.ClientSession,
     logger: logging.Logger,
 ) -> None:
-    """Скачивает медиа из media_url свежих черновиков и сохраняет Telegram file_id в custom_media.
-    Отправляет файл в чат пользователя с disable_notification=True, сразу удаляет сообщение."""
-    from aiogram.types import BufferedInputFile
-
+    """Скачивает медиа для ВСЕХ ожидающих черновиков проекта без custom_media.
+    Если CDN URL протух (404) — пробует повторно скрапить пост через embed URL."""
     result = await db_session.execute(
         select(PostDraft).where(
             PostDraft.project_id == project_id,
@@ -840,60 +922,58 @@ async def _cache_draft_media(
     if not drafts:
         return
 
+    changed = False
     for draft in drafts:
         if not draft.media_url:
             continue
         try:
+            media_url = draft.media_url
+            mtype = draft.media_type or "photo"
+
+            # Шаг 1: пробуем скачать оригинальный URL
+            data: bytes | None = None
             async with http_session.get(
-                draft.media_url,
+                media_url,
                 timeout=aiohttp.ClientTimeout(total=20),
                 headers={"User-Agent": "Mozilla/5.0"},
             ) as resp:
-                if resp.status != 200:
-                    logger.debug(f"Media cache {resp.status} for draft {draft.id}: {draft.media_url[:60]}")
-                    continue
-                data = await resp.read()
+                if resp.status == 200:
+                    data = await resp.read()
 
-            mtype = draft.media_type or "photo"
-            sent = None
+            # Шаг 2: если не получилось — пробуем свежий URL через embed скрапинг
+            if not data and draft.source_post_id:
+                fresh_url, fresh_type = await _refetch_post_media(http_session, draft.source_post_id)
+                if fresh_url:
+                    async with http_session.get(
+                        fresh_url,
+                        timeout=aiohttp.ClientTimeout(total=20),
+                        headers={"User-Agent": "Mozilla/5.0"},
+                    ) as resp2:
+                        if resp2.status == 200:
+                            data = await resp2.read()
+                            media_url = fresh_url
+                            if fresh_type:
+                                mtype = fresh_type
+                            # Обновляем media_url в базе на свежий
+                            draft.media_url = fresh_url
+                            draft.media_type = mtype
 
-            if mtype == "video":
-                sent = await bot.send_video(
-                    chat_id=user_tg_id,
-                    video=BufferedInputFile(data, filename="media.mp4"),
-                    disable_notification=True,
-                )
-                file_id = sent.video.file_id if sent and sent.video else None
-            elif mtype == "animation":
-                sent = await bot.send_animation(
-                    chat_id=user_tg_id,
-                    animation=BufferedInputFile(data, filename="media.mp4"),
-                    disable_notification=True,
-                )
-                file_id = sent.animation.file_id if sent and sent.animation else None
-            else:
-                sent = await bot.send_photo(
-                    chat_id=user_tg_id,
-                    photo=BufferedInputFile(data, filename="media.jpg"),
-                    disable_notification=True,
-                )
-                file_id = sent.photo[-1].file_id if sent and sent.photo else None
+            if not data:
+                logger.debug(f"Media unavailable for draft {draft.id}, skipping")
+                continue
 
+            file_id = await _upload_media_to_tg(bot, user_tg_id, data, mtype)
             if file_id:
                 draft.custom_media = file_id
-                logger.debug(f"Media cached for draft {draft.id} ({mtype})")
-
-            if sent:
-                try:
-                    await bot.delete_message(chat_id=user_tg_id, message_id=sent.message_id)
-                except Exception:
-                    pass
+                changed = True
+                logger.info(f"Media cached for draft {draft.id} ({mtype})")
 
         except Exception as e:
             logger.debug(f"Media cache failed for draft {draft.id}: {e}")
             continue
 
-    await db_session.commit()
+    if changed:
+        await db_session.commit()
 
 
 async def run_parser(session_factory: async_sessionmaker, bot=None, admin_ids: Optional[list[int]] = None) -> None:
@@ -945,19 +1025,19 @@ async def run_parser(session_factory: async_sessionmaker, bot=None, admin_ids: O
                     if count:
                         total_new += count
                         new_by_project[fresh_source.project_id] = new_by_project.get(fresh_source.project_id, 0) + count
-                        # Кешируем медиа новых черновиков — скачиваем пока URL свежий
-                        if bot and proj_user and proj_user.telegram_id:
-                            try:
-                                await _cache_draft_media(
-                                    db_session, bot,
-                                    fresh_source.project_id,
-                                    proj_user.telegram_id,
-                                    http_session, logger,
-                                )
-                            except Exception as _me:
-                                logger.debug(f"Media cache error for project {fresh_source.project_id}: {_me}")
                     elif fresh_source.source_type == SourceType.RSS:
                         logger.info(f"RSS {fresh_source.name}: 0 new posts")
+                    # Кешируем медиа всех ожидающих черновиков (новых и старых с протухшим URL)
+                    if bot and proj_user and proj_user.telegram_id:
+                        try:
+                            await _cache_draft_media(
+                                db_session, bot,
+                                fresh_source.project_id,
+                                proj_user.telegram_id,
+                                http_session, logger,
+                            )
+                        except Exception as _me:
+                            logger.debug(f"Media cache error for project {fresh_source.project_id}: {_me}")
 
                     # Проверяем не сломан ли источник (нет постов >24ч)
                     if bot and fresh_source.last_parsed_at:
