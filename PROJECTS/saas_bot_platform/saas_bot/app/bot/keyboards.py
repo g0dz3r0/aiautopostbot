@@ -148,7 +148,7 @@ def kb_product_manage(product_id: int) -> InlineKeyboardMarkup:
 # MODERATION (existing content bot)
 # ──────────────────────────────────────────────────────────────────────────────
 
-def kb_moderation(draft_id: int, has_media: bool = False, show_original: bool = False, lang: str = "ru") -> InlineKeyboardMarkup:
+def kb_moderation(draft_id: int, has_media: bool = False, show_original: bool = False, lang: str = "ru", has_post_buttons: bool = False) -> InlineKeyboardMarkup:
     if has_media:
         media_buttons = [
             InlineKeyboardButton(text=t("btn_original_media", lang), callback_data=f"use_original_media:{draft_id}"),
@@ -178,6 +178,12 @@ def kb_moderation(draft_id: int, has_media: bool = False, show_original: bool = 
         [
             InlineKeyboardButton(text=t("btn_ai_style", lang), callback_data=f"ai_style:{draft_id}"),
             InlineKeyboardButton(text=t("btn_regen", lang), callback_data=f"ai_regen:{draft_id}:news"),
+        ],
+        [
+            InlineKeyboardButton(
+                text="🔘 Кнопки поста ✅" if has_post_buttons else "🔘 Кнопки поста",
+                callback_data=f"post_buttons:{draft_id}",
+            ),
         ],
         media_buttons,
     ])

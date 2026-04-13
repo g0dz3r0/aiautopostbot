@@ -289,11 +289,19 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
 
             # Строим inline-кнопки под пост
             post_reply_markup: Optional[InlineKeyboardMarkup] = None
-            btns = channel_buttons.get(channel, [])
-            if btns and isinstance(btns, list):
+            channel_btns = channel_buttons.get(channel, [])
+            post_btns: list = []
+            if draft.custom_buttons:
+                try:
+                    import json as _pbj
+                    post_btns = _pbj.loads(draft.custom_buttons)
+                except Exception:
+                    pass
+            all_btns = (channel_btns if isinstance(channel_btns, list) else []) + post_btns
+            if all_btns:
                 rows = []
                 row: list[InlineKeyboardButton] = []
-                for btn in btns:
+                for btn in all_btns:
                     if isinstance(btn, dict) and btn.get("text") and btn.get("url"):
                         row.append(InlineKeyboardButton(text=btn["text"], url=btn["url"]))
                         if len(row) == 2:

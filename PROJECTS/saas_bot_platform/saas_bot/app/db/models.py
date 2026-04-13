@@ -281,6 +281,7 @@ class PostDraft(Base):
     media_url        : Mapped[Optional[str]]  = mapped_column(String(2000))   # URL фото/видео из оригинала
     media_type       : Mapped[Optional[str]]  = mapped_column(String(10))     # photo / video / None
     custom_media     : Mapped[Optional[str]]  = mapped_column(String(2000))   # вручную добавленное медиа (file_id)
+    custom_buttons   : Mapped[Optional[str]]  = mapped_column(Text, nullable=True)             # JSON: [{"text":"...","url":"..."}]
     status           : Mapped[PostStatus]     = mapped_column(SQLEnum(PostStatus), default=PostStatus.PENDING_APPROVAL)
     approved_by      : Mapped[Optional[int]]  = mapped_column(BigInteger)
     approved_at      : Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
