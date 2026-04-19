@@ -1886,7 +1886,15 @@ async def cb_reject(callback: CallbackQuery, session: AsyncSession, user: User, 
         return
     draft.status = PostStatus.REJECTED
     await session.commit()
-    await _safe_edit(callback.message, "❌ Пост отклонён")
+    # Если сообщение содержит медиа — удаляем и отправляем новое текстовое
+    if callback.message.photo or callback.message.video or callback.message.animation or callback.message.document:
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+        await callback.message.answer("❌ Пост отклонён")
+    else:
+        await _safe_edit(callback.message, "❌ Пост отклонён")
     await callback.answer()
 
 
