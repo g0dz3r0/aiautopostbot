@@ -776,6 +776,13 @@ async def parse_source(
 
         final_text = clean_post(ai_text if ai_text else base_text, source.name, footer_template=footer)
 
+        # Применяем blacklist к финальному тексту (после AI) — на случай если AI вставил слово заново
+        if keyword_blacklist:
+            import re as _re2
+            for kw in keyword_blacklist:
+                final_text = _re2.sub(_re2.escape(kw), "", final_text, flags=_re2.IGNORECASE)
+            final_text = _re2.sub(r"[ \t]{2,}", " ", final_text).strip()
+
         # Детектор рекламного поста — пропускаем если пост почти весь реклама
         # Используем pre_blacklist_text чтобы blacklist-удаления не влияли на детектор
         content_only = final_text.split("\n\n")[0] if "\n\n" in final_text else final_text

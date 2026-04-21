@@ -237,9 +237,11 @@ class Project(Base):
     channel_buttons     : Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON: {"@ch": [{"text":"Чат","url":"https://..."}]}
     photo_crop_bottom   : Mapped[int]           = mapped_column(Integer, default=0)   # % обрезки снизу (0-30)
     post_schedule       : Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON: ["09:00","14:00","19:00"]
-    schedule_utc_offset : Mapped[int]           = mapped_column(Integer, default=3)   # UTC offset (default +3 Moscow)
+    schedule_utc_offset : Mapped[int]           = mapped_column(Integer, default=3)   # UTC offset (fallback when timezone_name is null)
+    timezone_name       : Mapped[Optional[str]] = mapped_column(String(50), nullable=True, default="Europe/Moscow")  # IANA tz (pytz)
     min_post_interval   : Mapped[int]           = mapped_column(Integer, default=30)  # мин. интервал между постами (минуты)
     keyword_blacklist   : Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON: ["слово1","слово2"]
+    auto_square_photos  : Mapped[bool]          = mapped_column(Boolean, default=False)  # crop photos to 1080x1080 card with bottom bar
     created_at          : Mapped[datetime]      = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at          : Mapped[datetime]      = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
@@ -459,3 +461,23 @@ class TronInvoice(Base):
         Index("ix_tron_invoice_address", "address"),
         Index("ix_tron_invoice_status", "status"),
     )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# DAILY DIGEST
+# ──────────────────────────────────────────────────────────────────────────────
+
+class DailyDigest(Base):
+    """Ежедневный дайджест — автопост с ценами/новостями в канал."""
+    __tablename__ = "daily_digests"
+
+    id               : Mapped[int]               = mapped_column(Integer, primary_key=True)
+    project_id       : Mapped[int]               = mapped_column(Integer, ForeignKey("project.id", ondelete="CASCADE"), index=True, nullable=False)
+    is_enabled       : Mapped[bool]              = mapped_column(Boolean, default=False)
+    post_time        : Mapped[str]               = mapped_column(String(5), default="09:00")   # HH:MM
+    target_channels  : Mapped[Optional[str]]     = mapped_column(Text, nullable=True)            # JSON list of channel IDs
+    digest_type      : Mapped[str]               = mapped_column(String(50), default="crypto")   # crypto | news | custom
+    custom_template  : Mapped[Optional[str]]     = mapped_column(Text, nullable=True)
+    footer_text      : Mapped[Optional[str]]     = mapped_column(String(500), nullable=True)
+    last_sent_date   : Mapped[Optional[str]]     = mapped_column(String(10), nullable=True)      # YYYY-MM-DD — защита от двойной отправки в один день
+    created_at       : Mapped[datetime]          = mapped_column(DateTime(timezone=True), server_default=func.now())

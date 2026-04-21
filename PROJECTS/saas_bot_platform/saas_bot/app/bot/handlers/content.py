@@ -25,19 +25,37 @@ import json
 from datetime import datetime, timezone
 
 
-def _next_slot(schedule_json: str, utc_offset: int = 3) -> str | None:
-    """Returns the next scheduled time slot (HH:MM) after local time (UTC+offset)."""
+def _project_local_now(project) -> datetime:
+    """Возвращает текущее локальное время проекта с учётом timezone_name (pytz) или utc offset."""
+    tz_name = getattr(project, "timezone_name", None) if project is not None else None
+    if tz_name:
+        try:
+            import pytz as _pytz
+            return datetime.now(_pytz.timezone(tz_name))
+        except Exception:
+            pass
+    from datetime import timedelta as _td
+    offset = getattr(project, "schedule_utc_offset", 3) if project is not None else 3
+    return datetime.now(timezone.utc) + _td(hours=offset)
+
+
+def _next_slot(schedule_json: str, utc_offset: int = 3, project=None) -> str | None:
+    """Returns the next scheduled time slot (HH:MM) after local time + 2-minute buffer.
+    Same-day if possible, else wraps to first slot of next day."""
     try:
-        from datetime import timedelta
         slots = json.loads(schedule_json)
         if not slots:
             return None
-        local_now = datetime.now(timezone.utc) + timedelta(hours=utc_offset)
-        now_minutes = local_now.hour * 60 + local_now.minute
+        if project is not None:
+            local_now = _project_local_now(project)
+        else:
+            from datetime import timedelta as _td
+            local_now = datetime.now(timezone.utc) + _td(hours=utc_offset)
+        now_minutes = local_now.hour * 60 + local_now.minute + 2  # 2-минутный буфер
         parsed = sorted(slots, key=lambda s: int(s.split(":")[0]) * 60 + int(s.split(":")[1]))
         for slot in parsed:
             h, m = map(int, slot.split(":"))
-            if h * 60 + m > now_minutes:
+            if h * 60 + m >= now_minutes:
                 return slot
         return parsed[0]  # wrap around: first slot of next day
     except Exception:
@@ -174,6 +192,12 @@ class SettingsState(StatesGroup):
     waiting_schedule = State()
     waiting_blacklist = State()
     waiting_timezone = State()
+
+
+class DigestState(StatesGroup):
+    waiting_time = State()
+    waiting_footer = State()
+    waiting_custom = State()
 
 
 class AddChannelState(StatesGroup):
@@ -1505,17 +1529,69 @@ def _build_post_display(draft: "PostDraft", sources_map: dict) -> str:  # type: 
     else:
         display_text = header + (ai_clean or orig_clean)[:3000]
 
-    # Бейдж: есть медиа из источника, но пользователь ещё не добавил custom_media
-    if draft.media_url and not draft.custom_media:
-        media_icon = "🎬" if draft.media_type in ("video", "animation") else "🖼"
-        media_label = "видео/GIF" if draft.media_type in ("video", "animation") else "фото"
-        display_text += f"\n\n{media_icon} <i>Есть {media_label} из источника</i>"
+    # Бейдж: только для видео/GIF (фото показывается как прикреплённая картинка).
+    if draft.media_url and not draft.custom_media and draft.media_type in ("video", "animation", "gif"):
+        display_text += "\n\n🎬 <i>Есть видео/GIF из источника</i>"
 
     # Strip malformed <a> tags (no href) — Telegram rejects them with parse error
     import re as _re_fix
     display_text = _re_fix.sub(r'<a(?!\s+href=)[^>]*>(.*?)</a>', r'\1', display_text, flags=_re_fix.DOTALL)
 
     return display_text
+
+
+def _first_channel_watermark(project: Project) -> "str | None":
+    """Возвращает watermark для первого канала проекта (если задан)."""
+    if not project.channel_watermarks:
+        return None
+    try:
+        data = json.loads(project.channel_watermarks)
+    except Exception:
+        return None
+    channels: list = []
+    if project.telegram_channel_id:
+        try:
+            parsed = json.loads(project.telegram_channel_id)
+            if isinstance(parsed, str):
+                channels = [parsed]
+            elif isinstance(parsed, list):
+                channels = parsed
+        except Exception:
+            channels = [project.telegram_channel_id]
+    for ch in channels:
+        wm = data.get(ch)
+        if wm:
+            return wm
+    for v in data.values():
+        if v:
+            return v
+    return None
+
+
+async def _preview_photo_bytes(bot, media_src: str) -> "bytes | None":
+    """Скачивает photo bytes: если это URL — через aiohttp, если file_id — через bot.get_file."""
+    if not media_src:
+        return None
+    try:
+        if media_src.startswith("http"):
+            import aiohttp as _aiohttp
+            async with _aiohttp.ClientSession() as http:
+                async with http.get(
+                    media_src, timeout=_aiohttp.ClientTimeout(total=15),
+                    headers={"User-Agent": "Mozilla/5.0"},
+                ) as resp:
+                    if resp.status == 200:
+                        return await resp.read()
+            return None
+        tg_file = await bot.get_file(media_src)
+        if not tg_file.file_path:
+            return None
+        buf = await bot.download_file(tg_file.file_path)
+        if buf is None:
+            return None
+        return buf.read()
+    except Exception:
+        return None
 
 
 @router.message(F.text.in_({"📝 Очередь постов", "📝 Post Queue"}))
@@ -1581,6 +1657,7 @@ async def _show_queue_page(
 
     lang = get_lang(user)
     from app.services.publisher_service import sanitize_html as _sanitize_html
+    preview_wm = _first_channel_watermark(project)
     for draft in drafts:
         display_text = _sanitize_html(_build_post_display(draft, sources_map))
         has_media = bool(draft.media_url or draft.custom_media)
@@ -1590,22 +1667,50 @@ async def _show_queue_page(
         media_src = draft.custom_media or draft.media_url
         mtype = draft.media_type or "photo"
         if media_src:
+            sent_ok = False
             try:
-                if mtype == "video":
+                if mtype == "photo":
+                    from aiogram.types import BufferedInputFile
+                    photo_bytes = await _preview_photo_bytes(message.bot, media_src)
+                    if photo_bytes:
+                        from app.services.image_service import process_image as _pi
+                        processed = _pi(
+                            photo_bytes,
+                            watermark_text=preview_wm,
+                            crop_bottom_percent=getattr(project, "photo_crop_bottom", 0) or 0,
+                            auto_square=bool(getattr(project, "auto_square_photos", False)),
+                        )
+                        await message.answer_photo(
+                            photo=BufferedInputFile(processed, filename="preview.jpg"),
+                            caption=display_text[:1024], reply_markup=kb,
+                        )
+                        sent_ok = True
+                    else:
+                        await message.answer_photo(
+                            photo=media_src, caption=display_text[:1024], reply_markup=kb,
+                        )
+                        sent_ok = True
+                elif mtype == "video":
                     await message.answer_video(
                         video=media_src, caption=display_text[:1024], reply_markup=kb
                     )
-                elif mtype == "animation":
+                    sent_ok = True
+                elif mtype in ("animation", "gif"):
                     await message.answer_animation(
                         animation=media_src, caption=display_text[:1024], reply_markup=kb
                     )
+                    sent_ok = True
                 else:
                     await message.answer_photo(
                         photo=media_src, caption=display_text[:1024], reply_markup=kb
                     )
+                    sent_ok = True
             except Exception:
+                pass
+            if not sent_ok:
                 try:
-                    await message.answer(display_text, reply_markup=kb)
+                    badge = "🎬 <i>Есть видео/GIF</i>" if mtype in ("video", "animation", "gif") else "🖼 <i>Есть фото</i>"
+                    await message.answer(f"{display_text}\n\n{badge}", reply_markup=kb)
                 except Exception:
                     from bs4 import BeautifulSoup as _BS2
                     plain = _BS2(display_text, "html.parser").get_text("\n", strip=True)
@@ -1834,7 +1939,7 @@ async def cb_approve_scheduled(callback: CallbackQuery, session: AsyncSession, u
     await session.commit()
 
     lang = get_lang(user)
-    next_slot = _next_slot(project.post_schedule, getattr(project, "schedule_utc_offset", 3)) if project.post_schedule else None
+    next_slot = _next_slot(project.post_schedule, getattr(project, "schedule_utc_offset", 3), project=project) if project.post_schedule else None
     slot_str = next_slot or "—"
     await _safe_edit(callback.message, t("approve_queued", lang, slot=slot_str))
     await callback.answer(t("approve_queued_answer", lang))
@@ -2029,27 +2134,47 @@ async def cb_use_original_media(callback: CallbackQuery, session: AsyncSession, 
                     mtype = draft.media_type or "photo"
                     kb = kb_moderation(draft_id, has_media=True)
                     sent = None
+                    wm = _first_channel_watermark(project)
                     if mtype == "video":
+                        from app.services.image_service import apply_watermark_to_video as _awv
+                        try:
+                            data = _awv(data, wm or "") if wm else data
+                        except Exception:
+                            pass
                         input_file = BufferedInputFile(data, filename="media.mp4")
                         sent = await callback.message.answer_video(
                             video=input_file,
-                            caption="✅ Видео из источника добавлено к посту",
+                            caption="✅ Видео из источника (с водяным знаком)",
                             reply_markup=kb,
                         )
                         file_id = sent.video.file_id if sent and sent.video else None
-                    elif mtype == "animation":
-                        input_file = BufferedInputFile(data, filename="media.mp4")
+                    elif mtype in ("animation", "gif"):
+                        from app.services.image_service import process_gif as _pg
+                        try:
+                            data = _pg(data, watermark_text=wm) if wm else data
+                        except Exception:
+                            pass
+                        input_file = BufferedInputFile(data, filename="media.gif")
                         sent = await callback.message.answer_animation(
                             animation=input_file,
-                            caption="✅ GIF из источника добавлен к посту",
+                            caption="✅ GIF из источника (с водяным знаком)",
                             reply_markup=kb,
                         )
                         file_id = sent.animation.file_id if sent and sent.animation else None
                     else:
+                        from app.services.image_service import process_image as _pi
+                        try:
+                            data = _pi(
+                                data, watermark_text=wm,
+                                crop_bottom_percent=getattr(project, "photo_crop_bottom", 0) or 0,
+                                auto_square=bool(getattr(project, "auto_square_photos", False)),
+                            )
+                        except Exception:
+                            pass
                         input_file = BufferedInputFile(data, filename="media.jpg")
                         sent = await callback.message.answer_photo(
                             photo=input_file,
-                            caption="✅ Фото из источника добавлено к посту",
+                            caption="✅ Фото из источника (с водяным знаком)",
                             reply_markup=kb,
                         )
                         file_id = sent.photo[-1].file_id if sent and sent.photo else None
@@ -2988,17 +3113,23 @@ async def cb_edit_src_save(callback: CallbackQuery, session: AsyncSession, proje
 # ⚙️ НАСТРОЙКИ (расписание + черный список)
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _settings_kb(lang: str = "ru") -> InlineKeyboardMarkup:
+def _settings_kb(lang: str = "ru", auto_square: bool = False, digest_enabled: bool = False) -> InlineKeyboardMarkup:
+    sq_icon = "✅" if auto_square else "⬜"
+    dg_icon = "✅" if digest_enabled else "⬜"
     if lang == "ru":
         return InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="⏰ Расписание публикаций", callback_data="settings:schedule")],
             [InlineKeyboardButton(text="🌍 Часовой пояс",          callback_data="settings:timezone")],
             [InlineKeyboardButton(text="🚫 Черный список слов",    callback_data="settings:blacklist")],
+            [InlineKeyboardButton(text=f"📐 Квадратные фото {sq_icon}", callback_data="settings:square")],
+            [InlineKeyboardButton(text=f"📊 Дайджест {dg_icon}", callback_data="settings:digest")],
         ])
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⏰ Publication schedule",  callback_data="settings:schedule")],
         [InlineKeyboardButton(text="🌍 Timezone",              callback_data="settings:timezone")],
         [InlineKeyboardButton(text="🚫 Keyword blacklist",     callback_data="settings:blacklist")],
+        [InlineKeyboardButton(text=f"📐 Square photos {sq_icon}", callback_data="settings:square")],
+        [InlineKeyboardButton(text=f"📊 Digest {dg_icon}", callback_data="settings:digest")],
     ])
 
 
@@ -3056,7 +3187,7 @@ async def show_settings(message: Message, session: AsyncSession, user: User, pro
             f"Сейчас: <b>{blacklist_text}</b>\n"
             "Эти слова автоматически убираются из текста поста.\n\n"
             "Нажми кнопку для изменения:",
-            reply_markup=_settings_kb(lang),
+            reply_markup=_settings_kb(lang, auto_square=bool(getattr(project, "auto_square_photos", False)), digest_enabled=await _is_digest_enabled(session, project.id)),
         )
     else:
         await message.answer(
@@ -3077,7 +3208,7 @@ async def show_settings(message: Message, session: AsyncSession, user: User, pro
             f"Current: <b>{blacklist_text}</b>\n"
             "These words are automatically removed from post text.\n\n"
             "Press a button to change:",
-            reply_markup=_settings_kb(lang),
+            reply_markup=_settings_kb(lang, auto_square=bool(getattr(project, "auto_square_photos", False)), digest_enabled=await _is_digest_enabled(session, project.id)),
         )
 
 
@@ -3197,25 +3328,6 @@ async def process_blacklist(message: Message, state: FSMContext, session: AsyncS
 
 
 
-@router.callback_query(F.data == "settings:timezone")
-async def cb_settings_timezone(callback: CallbackQuery, state: FSMContext, project: Project):
-    assert isinstance(callback.message, Message)
-    current = getattr(project, "schedule_utc_offset", 3)
-    tz_str = f"UTC+{current}" if current >= 0 else f"UTC{current}"
-    await state.set_state(SettingsState.waiting_timezone)
-    await callback.answer()
-    await callback.message.answer(
-        f"🌍 <b>Часовой пояс</b>\n\n"
-        f"Сейчас: <b>{tz_str}</b>\n\n"
-        f"Введи смещение от UTC:\n"
-        f"<code>3</code> — Москва (UTC+3)\n"
-        f"<code>2</code> — Киев (UTC+2)\n"
-        f"<code>5</code> — Екатеринбург (UTC+5)\n"
-        f"<code>0</code> — UTC\n\n"
-        f"/cancel для отмены."
-    )
-
-
 @router.message(SettingsState.waiting_timezone, F.text)
 async def process_timezone(message: Message, state: FSMContext, session: AsyncSession, project: Project):
     text = (message.text or "").strip().lstrip("+")
@@ -3231,10 +3343,407 @@ async def process_timezone(message: Message, state: FSMContext, session: AsyncSe
         await message.answer("⚠️ Введи число от -12 до 14.")
         return
     project.schedule_utc_offset = offset
+    project.timezone_name = None  # отключаем IANA если задан явный offset
     await session.commit()
     await state.clear()
     tz_str = f"UTC+{offset}" if offset >= 0 else f"UTC{offset}"
     await message.answer(f"✅ Часовой пояс сохранён: <b>{tz_str}</b>")
+
+
+_TZ_NAMES = [
+    "Europe/Moscow", "Europe/Kiev", "Europe/London", "Europe/Berlin",
+    "America/New_York", "America/Los_Angeles",
+    "Asia/Dubai", "Asia/Tashkent", "Asia/Almaty",
+]
+
+
+@router.callback_query(F.data == "settings:timezone")
+async def cb_settings_timezone_menu(callback: CallbackQuery, project: Project):
+    assert isinstance(callback.message, Message)
+    await callback.answer()
+    rows = []
+    current = getattr(project, "timezone_name", None) or "—"
+    for tz in _TZ_NAMES:
+        mark = "✅ " if tz == current else ""
+        rows.append([InlineKeyboardButton(text=f"{mark}{tz}", callback_data=f"tz_pick:{tz}")])
+    rows.append([InlineKeyboardButton(text="🔢 Ввести UTC offset вручную", callback_data="tz_manual")])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    await callback.message.answer(
+        f"🌍 <b>Часовой пояс</b>\n\nСейчас: <b>{current}</b>\n\nВыбери из списка или задай UTC offset вручную:",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(F.data.startswith("tz_pick:"))
+async def cb_tz_pick(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data
+    assert isinstance(callback.message, Message)
+    tz = callback.data.split(":", 1)[1]
+    try:
+        import pytz
+        pytz.timezone(tz)
+    except Exception:
+        await callback.answer("⚠️ Неизвестный часовой пояс", show_alert=True)
+        return
+    project.timezone_name = tz
+    await session.commit()
+    await callback.answer(f"✅ {tz}", show_alert=False)
+    try:
+        await callback.message.edit_text(f"✅ Часовой пояс сохранён: <b>{tz}</b>")
+    except Exception:
+        await callback.message.answer(f"✅ Часовой пояс сохранён: <b>{tz}</b>")
+
+
+@router.callback_query(F.data == "tz_manual")
+async def cb_tz_manual(callback: CallbackQuery, state: FSMContext, project: Project):
+    assert isinstance(callback.message, Message)
+    current = getattr(project, "schedule_utc_offset", 3)
+    tz_str = f"UTC+{current}" if current >= 0 else f"UTC{current}"
+    await state.set_state(SettingsState.waiting_timezone)
+    await callback.answer()
+    await callback.message.answer(
+        f"🌍 <b>Часовой пояс (вручную)</b>\n\n"
+        f"Сейчас: <b>{tz_str}</b>\n\n"
+        f"Введи смещение от UTC:\n"
+        f"<code>3</code> — Москва (UTC+3)\n"
+        f"<code>2</code> — Киев (UTC+2)\n"
+        f"<code>5</code> — Екатеринбург (UTC+5)\n"
+        f"<code>0</code> — UTC\n\n"
+        f"/cancel для отмены."
+    )
+
+
+@router.callback_query(F.data == "settings:square")
+async def cb_settings_square(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert isinstance(callback.message, Message)
+    project.auto_square_photos = not bool(getattr(project, "auto_square_photos", False))
+    await session.commit()
+    state_txt = "включена ✅" if project.auto_square_photos else "выключена ⬜"
+    await callback.answer(f"Обрезка в квадрат {state_txt}", show_alert=False)
+    try:
+        await callback.message.edit_text(
+            f"📐 <b>Квадратные фото</b>: {state_txt}\n\n"
+            "При включении фото будет автоматически обрезано в квадрат 1080×1080 "
+            "с тёмным баром и водяным знаком снизу."
+        )
+    except Exception:
+        pass
+
+
+async def _is_digest_enabled(session: AsyncSession, project_id: int) -> bool:
+    from app.db.models import DailyDigest
+    r = await session.execute(
+        select(DailyDigest).where(DailyDigest.project_id == project_id, DailyDigest.is_enabled == True)
+    )
+    return r.scalar_one_or_none() is not None
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 📊 ДАЙДЖЕСТ
+# ──────────────────────────────────────────────────────────────────────────────
+
+async def _get_or_create_digest(session: AsyncSession, project_id: int):
+    from app.db.models import DailyDigest
+    r = await session.execute(
+        select(DailyDigest).where(DailyDigest.project_id == project_id)
+    )
+    d = r.scalar_one_or_none()
+    if d is None:
+        d = DailyDigest(project_id=project_id)
+        session.add(d)
+        await session.commit()
+        await session.refresh(d)
+    return d
+
+
+def _digest_type_ru(t: str) -> str:
+    return {"crypto": "📈 Крипто", "news": "📰 Новости", "custom": "✏️ Кастомный"}.get(t, t)
+
+
+def _digest_targets_preview(raw, project: Project) -> str:
+    try:
+        if raw:
+            v = json.loads(raw)
+            if isinstance(v, list) and v:
+                return ", ".join(v[:3]) + (f" +{len(v)-3}" if len(v) > 3 else "")
+    except Exception:
+        pass
+    return "каналы проекта (по умолчанию)"
+
+
+def _digest_menu_kb(digest) -> InlineKeyboardMarkup:
+    toggle_icon = "✅" if digest.is_enabled else "⬜"
+    rows = [
+        [InlineKeyboardButton(text=f"{toggle_icon} Включено", callback_data="digest:toggle")],
+        [InlineKeyboardButton(text=f"⏰ Время: {digest.post_time}", callback_data="digest:time")],
+        [InlineKeyboardButton(text=f"🎨 Тип: {_digest_type_ru(digest.digest_type)}", callback_data="digest:type")],
+        [InlineKeyboardButton(text="📣 Каналы для дайджеста", callback_data="digest:channels")],
+        [InlineKeyboardButton(text="📝 Футер", callback_data="digest:footer")],
+    ]
+    if digest.digest_type == "custom":
+        rows.append([InlineKeyboardButton(text="✏️ Кастомный шаблон", callback_data="digest:custom")])
+    rows.append([InlineKeyboardButton(text="« Назад к настройкам", callback_data="digest:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _render_digest_menu(message: Message, project: Project, digest) -> None:
+    targets = _digest_targets_preview(digest.target_channels, project)
+    footer = digest.footer_text or "—"
+    status = "✅ включён" if digest.is_enabled else "⬜ выключен"
+    body = (
+        f"📊 <b>Ежедневный дайджест</b>\n\n"
+        f"Статус: <b>{status}</b>\n"
+        f"Время (местное): <b>{digest.post_time}</b>\n"
+        f"Тип: <b>{_digest_type_ru(digest.digest_type)}</b>\n"
+        f"Каналы: <b>{targets}</b>\n"
+        f"Футер: <b>{footer[:100]}</b>\n\n"
+        f"Дайджест публикуется раз в сутки в заданное время по часовому поясу проекта."
+    )
+    kb = _digest_menu_kb(digest)
+    try:
+        await message.edit_text(body, reply_markup=kb)
+    except Exception:
+        await message.answer(body, reply_markup=kb)
+
+
+@router.callback_query(F.data == "settings:digest")
+async def cb_settings_digest(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert isinstance(callback.message, Message)
+    digest = await _get_or_create_digest(session, project.id)
+    await callback.answer()
+    await _render_digest_menu(callback.message, project, digest)
+
+
+@router.callback_query(F.data == "digest:toggle")
+async def cb_digest_toggle(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert isinstance(callback.message, Message)
+    digest = await _get_or_create_digest(session, project.id)
+    digest.is_enabled = not digest.is_enabled
+    await session.commit()
+    await callback.answer("✅ Включено" if digest.is_enabled else "⬜ Выключено")
+    await _render_digest_menu(callback.message, project, digest)
+
+
+@router.callback_query(F.data == "digest:time")
+async def cb_digest_time(callback: CallbackQuery, state: FSMContext, session: AsyncSession, project: Project):
+    assert isinstance(callback.message, Message)
+    digest = await _get_or_create_digest(session, project.id)
+    await state.set_state(DigestState.waiting_time)
+    await callback.answer()
+    await callback.message.answer(
+        f"⏰ <b>Время публикации дайджеста</b>\n\n"
+        f"Сейчас: <b>{digest.post_time}</b>\n\n"
+        f"Введи время в формате <code>HH:MM</code> (24h, по часовому поясу проекта):\n"
+        f"<code>09:00</code>\n\n"
+        f"/cancel для отмены."
+    )
+
+
+@router.message(DigestState.waiting_time, F.text)
+async def process_digest_time(message: Message, state: FSMContext, session: AsyncSession, project: Project):
+    text = (message.text or "").strip()
+    if text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+    import re as _re
+    m = _re.match(r"^(\d{1,2}):(\d{2})$", text)
+    if not m:
+        await message.answer("⚠️ Неверный формат. Пример: <code>09:00</code>")
+        return
+    h, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= h <= 23 and 0 <= mm <= 59):
+        await message.answer("⚠️ Неверное время.")
+        return
+    digest = await _get_or_create_digest(session, project.id)
+    digest.post_time = f"{h:02d}:{mm:02d}"
+    await session.commit()
+    await state.clear()
+    await message.answer(f"✅ Время сохранено: <b>{digest.post_time}</b>")
+
+
+@router.callback_query(F.data == "digest:type")
+async def cb_digest_type(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert isinstance(callback.message, Message)
+    digest = await _get_or_create_digest(session, project.id)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"{'✅ ' if digest.digest_type=='crypto' else ''}📈 Крипто", callback_data="digest:type_set:crypto")],
+        [InlineKeyboardButton(text=f"{'✅ ' if digest.digest_type=='news' else ''}📰 Новости (скоро)", callback_data="digest:type_set:news")],
+        [InlineKeyboardButton(text=f"{'✅ ' if digest.digest_type=='custom' else ''}✏️ Кастомный", callback_data="digest:type_set:custom")],
+        [InlineKeyboardButton(text="« Назад", callback_data="settings:digest")],
+    ])
+    await callback.answer()
+    try:
+        await callback.message.edit_text("🎨 <b>Выбери тип дайджеста:</b>", reply_markup=kb)
+    except Exception:
+        await callback.message.answer("🎨 <b>Выбери тип дайджеста:</b>", reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("digest:type_set:"))
+async def cb_digest_type_set(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data and isinstance(callback.message, Message)
+    new_type = callback.data.split(":", 2)[2]
+    if new_type not in ("crypto", "news", "custom"):
+        await callback.answer("⚠️ Неизвестный тип", show_alert=True)
+        return
+    digest = await _get_or_create_digest(session, project.id)
+    digest.digest_type = new_type
+    await session.commit()
+    await callback.answer(f"✅ {_digest_type_ru(new_type)}")
+    await _render_digest_menu(callback.message, project, digest)
+
+
+@router.callback_query(F.data == "digest:channels")
+async def cb_digest_channels(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert isinstance(callback.message, Message)
+    digest = await _get_or_create_digest(session, project.id)
+    project_channels: list[str] = []
+    if project.telegram_channel_id:
+        try:
+            v = json.loads(project.telegram_channel_id)
+            project_channels = v if isinstance(v, list) else [v]
+        except Exception:
+            project_channels = [project.telegram_channel_id]
+    selected: list[str] = []
+    if digest.target_channels:
+        try:
+            v = json.loads(digest.target_channels)
+            if isinstance(v, list):
+                selected = [str(x) for x in v]
+        except Exception:
+            pass
+    if not project_channels:
+        await callback.answer("Сначала добавь каналы в проект", show_alert=True)
+        return
+    rows = []
+    for ch in project_channels:
+        mark = "✅ " if ch in selected else "⬜ "
+        rows.append([InlineKeyboardButton(text=f"{mark}{ch}", callback_data=f"digest:ch_tog:{ch}")])
+    rows.append([InlineKeyboardButton(text="🧹 Очистить (все каналы проекта)", callback_data="digest:ch_clear")])
+    rows.append([InlineKeyboardButton(text="« Назад", callback_data="settings:digest")])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    await callback.answer()
+    try:
+        await callback.message.edit_text(
+            "📣 <b>Каналы для дайджеста</b>\n\nЕсли ничего не выбрано — дайджест пойдёт во все каналы проекта.",
+            reply_markup=kb,
+        )
+    except Exception:
+        await callback.message.answer(
+            "📣 <b>Каналы для дайджеста</b>\n\nЕсли ничего не выбрано — дайджест пойдёт во все каналы проекта.",
+            reply_markup=kb,
+        )
+
+
+@router.callback_query(F.data.startswith("digest:ch_tog:"))
+async def cb_digest_ch_toggle(callback: CallbackQuery, session: AsyncSession, project: Project):
+    assert callback.data and isinstance(callback.message, Message)
+    ch = callback.data.split(":", 2)[2]
+    digest = await _get_or_create_digest(session, project.id)
+    selected: list[str] = []
+    if digest.target_channels:
+        try:
+            v = json.loads(digest.target_channels)
+            if isinstance(v, list):
+                selected = [str(x) for x in v]
+        except Exception:
+            pass
+    if ch in selected:
+        selected.remove(ch)
+    else:
+        selected.append(ch)
+    digest.target_channels = json.dumps(selected) if selected else None
+    await session.commit()
+    await callback.answer("✅")
+    # re-render channels picker
+    await cb_digest_channels(callback, session, project)
+
+
+@router.callback_query(F.data == "digest:ch_clear")
+async def cb_digest_ch_clear(callback: CallbackQuery, session: AsyncSession, project: Project):
+    digest = await _get_or_create_digest(session, project.id)
+    digest.target_channels = None
+    await session.commit()
+    await callback.answer("🧹 Сброшено")
+    await cb_digest_channels(callback, session, project)
+
+
+@router.callback_query(F.data == "digest:footer")
+async def cb_digest_footer(callback: CallbackQuery, state: FSMContext, session: AsyncSession, project: Project):
+    assert isinstance(callback.message, Message)
+    digest = await _get_or_create_digest(session, project.id)
+    await state.set_state(DigestState.waiting_footer)
+    await callback.answer()
+    current = digest.footer_text or "—"
+    await callback.message.answer(
+        f"📝 <b>Футер дайджеста</b>\n\n"
+        f"Сейчас: <b>{current[:200]}</b>\n\n"
+        f"Введи текст футера (можно с HTML: <code>&lt;b&gt;</code>, <code>&lt;a href&gt;</code>).\n"
+        f"Напиши <b>off</b> чтобы убрать.\n"
+        f"/cancel для отмены."
+    )
+
+
+@router.message(DigestState.waiting_footer, F.text)
+async def process_digest_footer(message: Message, state: FSMContext, session: AsyncSession, project: Project):
+    text = (message.text or "").strip()
+    if text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+    digest = await _get_or_create_digest(session, project.id)
+    if text.lower() == "off":
+        digest.footer_text = None
+        await session.commit()
+        await state.clear()
+        await message.answer("✅ Футер убран.")
+        return
+    digest.footer_text = text[:500]
+    await session.commit()
+    await state.clear()
+    await message.answer("✅ Футер сохранён.")
+
+
+@router.callback_query(F.data == "digest:custom")
+async def cb_digest_custom(callback: CallbackQuery, state: FSMContext, session: AsyncSession, project: Project):
+    assert isinstance(callback.message, Message)
+    digest = await _get_or_create_digest(session, project.id)
+    await state.set_state(DigestState.waiting_custom)
+    await callback.answer()
+    current = digest.custom_template or "—"
+    await callback.message.answer(
+        f"✏️ <b>Кастомный шаблон дайджеста</b>\n\n"
+        f"Сейчас:\n<code>{current[:500]}</code>\n\n"
+        f"Введи полный текст (HTML разрешён). Этот текст будет отправляться каждый день.\n"
+        f"/cancel для отмены."
+    )
+
+
+@router.message(DigestState.waiting_custom, F.text)
+async def process_digest_custom(message: Message, state: FSMContext, session: AsyncSession, project: Project):
+    text = (message.text or "").strip()
+    if text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+    if len(text) < 5:
+        await message.answer("⚠️ Слишком короткий шаблон.")
+        return
+    digest = await _get_or_create_digest(session, project.id)
+    digest.custom_template = text[:4000]
+    await session.commit()
+    await state.clear()
+    await message.answer("✅ Шаблон сохранён.")
+
+
+@router.callback_query(F.data == "digest:back")
+async def cb_digest_back(callback: CallbackQuery):
+    assert isinstance(callback.message, Message)
+    await callback.answer()
+    try:
+        await callback.message.edit_text("⚙️ Вернись в меню настроек через «⚙️ Настройки».")
+    except Exception:
+        pass
 
 
 # ──────────────────────────────────────────────────────────────────────────────

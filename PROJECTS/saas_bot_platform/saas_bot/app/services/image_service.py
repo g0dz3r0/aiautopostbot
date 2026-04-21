@@ -3,9 +3,15 @@ Image Service — обработка фото перед публикацией.
 - Автоматическое обнаружение и обрезка однотонных полос (водяные знаки снизу/сверху)
 - Принудительная обрезка снизу на заданный %
 - Добавление собственного текстового водяного знака
+- Video watermark через ffmpeg
+- Crop to square card с нижним баром и watermark
 """
 import io
 import logging
+import os
+import shutil
+import subprocess
+import tempfile
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -179,10 +185,142 @@ def process_gif(
         return image_bytes
 
 
+_FONT_PATHS = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+]
+
+
+def _find_system_font() -> Optional[str]:
+    for fp in _FONT_PATHS:
+        if os.path.isfile(fp):
+            return fp
+    return None
+
+
+def apply_watermark_to_video(video_bytes: bytes, watermark_text: str) -> bytes:
+    """Наносит текстовый watermark на видео через ffmpeg.
+    При любой ошибке возвращает оригинальные байты без изменений."""
+    if not watermark_text or not watermark_text.strip():
+        return video_bytes
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        logger.info("ffmpeg not found — skip video watermark")
+        return video_bytes
+
+    font_path = _find_system_font()
+    if not font_path:
+        logger.info("No system font found for video watermark — skip")
+        return video_bytes
+
+    safe_text = watermark_text.strip().replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+
+    tmp_dir = tempfile.mkdtemp(prefix="vwm_")
+    in_path = os.path.join(tmp_dir, "in.mp4")
+    out_path = os.path.join(tmp_dir, "out.mp4")
+
+    try:
+        with open(in_path, "wb") as f:
+            f.write(video_bytes)
+
+        drawtext = (
+            f"drawtext=fontfile='{font_path}':text='{safe_text}':"
+            f"fontcolor=white:fontsize=h/20:box=1:boxcolor=black@0.5:boxborderw=12:"
+            f"x=(w-text_w)/2:y=h-text_h-h*0.03"
+        )
+
+        cmd = [
+            ffmpeg, "-y", "-i", in_path,
+            "-vf", drawtext,
+            "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+            "-c:a", "copy",
+            "-movflags", "+faststart",
+            out_path,
+        ]
+        proc = subprocess.run(
+            cmd, capture_output=True, timeout=180,
+        )
+        if proc.returncode != 0:
+            logger.warning(f"ffmpeg failed (rc={proc.returncode}): {proc.stderr[:400]!r}")
+            return video_bytes
+        with open(out_path, "rb") as f:
+            return f.read()
+    except Exception as e:
+        logger.error(f"Video watermark error: {e}")
+        return video_bytes
+    finally:
+        try:
+            for p in (in_path, out_path):
+                if os.path.isfile(p):
+                    os.remove(p)
+            os.rmdir(tmp_dir)
+        except Exception:
+            pass
+
+
+def crop_to_square_card(img: "Any", watermark_text: Optional[str]) -> "Any":
+    """Обрезает изображение в квадрат 1080x1080 с тёмным баром и watermark снизу."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    base = img.convert("RGBA")
+    w, h = base.size
+
+    if w >= h:
+        side = h
+        left = (w - side) // 2
+        top = 0
+    else:
+        side = w
+        left = 0
+        top = (h - side) // 2
+    square = base.crop((left, top, left + side, top + side))
+    square = square.resize((1080, 1080), Image.LANCZOS)
+
+    W, H = square.size
+    bar_h = int(H * 0.12)
+    radius = 20
+
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    bar_top = H - bar_h
+    draw.rectangle((0, bar_top + radius, W, H), fill=(0, 0, 0, 175))
+    draw.rectangle((radius, bar_top, W - radius, bar_top + radius), fill=(0, 0, 0, 175))
+    draw.pieslice((0, bar_top, 2 * radius, bar_top + 2 * radius), 180, 270, fill=(0, 0, 0, 175))
+    draw.pieslice((W - 2 * radius, bar_top, W, bar_top + 2 * radius), 270, 360, fill=(0, 0, 0, 175))
+
+    if watermark_text and watermark_text.strip():
+        font_size = max(20, int(H * 0.04))
+        font = None
+        fp = _find_system_font()
+        if fp:
+            try:
+                font = ImageFont.truetype(fp, font_size)
+            except Exception:
+                font = None
+        if font is None:
+            try:
+                font = ImageFont.load_default(size=font_size)  # type: ignore[assignment]
+            except TypeError:
+                font = ImageFont.load_default()
+        text = watermark_text.strip()
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        tx = (W - tw) // 2
+        ty = bar_top + (bar_h - th) // 2
+        draw.text((tx + 1, ty + 1), text, font=font, fill=(0, 0, 0, 180))
+        draw.text((tx, ty), text, font=font, fill=(255, 255, 255, 240))
+
+    return Image.alpha_composite(square, overlay)
+
+
 def process_image(
     image_bytes: bytes,
     watermark_text: Optional[str] = None,
     crop_bottom_percent: int = 0,
+    auto_square: bool = False,
 ) -> bytes:
     """
     Обрабатывает изображение:
@@ -227,6 +365,18 @@ def process_image(
             img = img.crop((0, 0, w, h - total_crop))
             w, h = img.size
             logger.info(f"Image cropped: {total_crop}px from bottom (auto={strip_height}, forced={forced_crop})")
+
+        # ── 2.5. Auto-square: обрезка в квадрат с баром и watermark снизу ──
+        if auto_square:
+            try:
+                img = crop_to_square_card(img, watermark_text)
+                w, h = img.size
+                # После auto_square watermark уже встроен в бар — не рисуем его второй раз
+                output = io.BytesIO()
+                img.convert("RGB").save(output, format="JPEG", quality=92)
+                return output.getvalue()
+            except Exception as sq_err:
+                logger.error(f"Square crop error: {sq_err}")
 
         # ── 3. Водяной знак — pill badge внизу по центру ──
         if watermark_text and watermark_text.strip():

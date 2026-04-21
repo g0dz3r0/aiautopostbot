@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.models import PostDraft, PostStatus, Project, SubscriptionPlan
-from app.services.image_service import process_image
+from app.services.image_service import apply_watermark_to_video, process_gif, process_image
 
 logger = logging.getLogger(__name__)
 
@@ -99,9 +99,24 @@ def sanitize_html(text: str) -> str:
     return ''.join(parts)
 
 
-def _should_publish_now(schedule_json: Optional[str], utc_offset: int = 3) -> bool:
+def _project_local_now(utc_offset: int = 3, tz_name: Optional[str] = None) -> datetime:
+    """Возвращает текущее локальное время: pytz.timezone(tz_name) если задан, иначе UTC+offset."""
+    if tz_name:
+        try:
+            import pytz as _pytz
+            return datetime.now(_pytz.timezone(tz_name))
+        except Exception:
+            pass
+    return datetime.now(timezone.utc) + timedelta(hours=utc_offset)
+
+
+def _should_publish_now(
+    schedule_json: Optional[str],
+    utc_offset: int = 3,
+    tz_name: Optional[str] = None,
+) -> bool:
     """Возвращает True если сейчас подходящее время для публикации по расписанию.
-    utc_offset — смещение от UTC (по умолчанию +3 = Москва).
+    utc_offset/tz_name — часовой пояс проекта (pytz имеет приоритет).
     """
     if not schedule_json:
         return True  # нет расписания — публикуем всегда
@@ -109,8 +124,7 @@ def _should_publish_now(schedule_json: Optional[str], utc_offset: int = 3) -> bo
         slots = json.loads(schedule_json)
         if not slots:
             return True
-        from datetime import timedelta
-        local_now = datetime.now(timezone.utc) + timedelta(hours=utc_offset)
+        local_now = _project_local_now(utc_offset, tz_name)
         now_minutes = local_now.hour * 60 + local_now.minute
         for slot in slots:
             h, m = map(int, slot.split(":"))
@@ -209,8 +223,8 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
             if not raw_media_bytes:
                 logger.warning(f"Could not download media, sending text only")
         else:
-            # file_id — скачиваем через Telegram API чтобы применить watermark (только фото)
-            if media_type == "photo":
+            # file_id — скачиваем через Telegram API чтобы применить watermark (photo/video/gif)
+            if media_type in ("photo", "video", "animation", "gif"):
                 try:
                     tg_file = await bot.get_file(media_source)
                     if tg_file.file_path:
@@ -321,10 +335,23 @@ async def publish_post(bot: Bot, session: AsyncSession, draft: PostDraft) -> boo
                         raw_media_bytes,
                         watermark_text=wm,
                         crop_bottom_percent=getattr(project, "photo_crop_bottom", 0) or 0,
+                        auto_square=bool(getattr(project, "auto_square_photos", False)),
                     )
                     media_input = BufferedInputFile(processed, filename="media.jpg")
-                elif media_type == "animation":
-                    media_input = BufferedInputFile(raw_media_bytes, filename="media.gif")
+                elif media_type in ("animation", "gif"):
+                    try:
+                        processed_gif = process_gif(raw_media_bytes, watermark_text=wm)
+                    except Exception as gif_err:
+                        logger.error(f"GIF watermark error: {gif_err}")
+                        processed_gif = raw_media_bytes
+                    media_input = BufferedInputFile(processed_gif, filename="media.gif")
+                elif media_type == "video":
+                    try:
+                        processed_vid = apply_watermark_to_video(raw_media_bytes, wm or "")
+                    except Exception as vid_err:
+                        logger.error(f"Video watermark error: {vid_err}")
+                        processed_vid = raw_media_bytes
+                    media_input = BufferedInputFile(processed_vid, filename="media.mp4")
                 else:
                     media_input = BufferedInputFile(raw_media_bytes, filename="media.mp4")
             elif media_file_id:
@@ -472,13 +499,14 @@ async def publish_pending(bot: Bot, session_factory: async_sessionmaker) -> int:
 
             # Проверяем расписание
             utc_offset = getattr(project, "schedule_utc_offset", 3)
+            tz_name = getattr(project, "timezone_name", None)
             scheduled_for = getattr(fresh, "scheduled_for", None)
             if scheduled_for:
                 # Пост привязан к конкретному слоту — проверяем только его
-                if not _should_publish_now(f'["{scheduled_for}"]', utc_offset):
+                if not _should_publish_now(f'["{scheduled_for}"]', utc_offset, tz_name):
                     logger.debug(f"Draft {fresh.id}: skipped — waiting for slot {scheduled_for}")
                     continue
-            elif not _should_publish_now(project.post_schedule, utc_offset):
+            elif not _should_publish_now(project.post_schedule, utc_offset, tz_name):
                 logger.debug(f"Draft {fresh.id}: skipped — not in schedule window")
                 continue
 
@@ -518,6 +546,13 @@ async def publish_pending(bot: Bot, session_factory: async_sessionmaker) -> int:
                         "user_tg_id": pub_user.telegram_id if pub_user else None,
                     }
                 published_by_project[project.id]["count"] += 1
+
+    # Отправляем ежедневные дайджесты (если подошло время)
+    try:
+        from app.services.digest_service import send_daily_digests
+        await send_daily_digests(bot, session_factory)
+    except Exception as digest_err:
+        logger.error(f"Daily digest run failed: {digest_err}")
 
     # Отправляем батчевые уведомления пользователям
     for proj_id, info in published_by_project.items():
