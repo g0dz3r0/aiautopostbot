@@ -28,7 +28,6 @@ jobs:
           BOT_TOKEN: "123456789:CI-TEST-TOKEN"
           SUPER_ADMIN_IDS: "111, 222"
           ENCRYPTION_KEY: "ci-test-encryption-key"
-          JWT_SECRET: "ci-test-jwt-secret"
         run: pytest tests/ -v
 
       - name: Import smoke test (handler registration)

@@ -118,34 +118,6 @@ async def _notify_user(telegram_id: int, amount: Decimal):
         log.warning("Could not notify user %s: %s", telegram_id, e)
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# DASHBOARD
-# ──────────────────────────────────────────────────────────────────────────────
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-from pathlib import Path
-import os
-
-from app.web.api import router as dashboard_router, health_router
-from app.config.settings import settings as _settings
-
-# Подключаем API роутер
-app.include_router(health_router)
-app.include_router(dashboard_router)
-
-# Отдаём HTML дашборд
-STATIC_DIR = Path(__file__).parent / "web" / "static"
-
-@app.get("/")
-async def serve_dashboard():
-    html_path = STATIC_DIR / "dashboard.html"
-    content = html_path.read_text()
-    # Вставляем имя бота из настроек
-    bot_username = _settings.bot_token.split(":")[0]  # fallback
-    content = content.replace("window.BOT_NAME || 'AIautopostsbot'", f"'{_settings.bot_token}'")
-    # Лучше — просто хардкодим через переменную
-    return FileResponse(html_path, media_type="text/html")
-
-@app.get("/dashboard")
-async def serve_dashboard_alias():
-    return FileResponse(STATIC_DIR / "dashboard.html", media_type="text/html")
+@app.get("/health")
+async def health_check():
+    return {"status": "ok"}

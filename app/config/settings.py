@@ -32,20 +32,10 @@ class Settings(BaseSettings):
     telegram_api_id: str = ""
     telegram_api_hash: str = ""
 
-    # JWT secret — отдельный ключ, не bot_token
-    jwt_secret: str = ""
 
     # Ключ шифрования чувствительных полей БД (userbot_session, groq_api_key).
     # Если пуст — выводится из bot_token. Рекомендуется задать явно в .env.
     encryption_key: str = ""
-
-    @property
-    def jwt_secret_key(self) -> str:
-        """Возвращает JWT секрет. Если не задан — генерирует из bot_token + соль."""
-        if self.jwt_secret:
-            return self.jwt_secret
-        import hashlib
-        return hashlib.sha256(f"jwt:{self.bot_token}:v2".encode()).hexdigest()
 
     class Config:
         env_file = ".env"

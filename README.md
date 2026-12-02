@@ -12,7 +12,7 @@ Telegram SaaS-бот для автопостинга: парсит источн�
 - ⏰ **Автопостинг по расписанию** (`["09:00","14:00"]`), часовые пояса, дневной дайджест
 - 👤 **Userbot-публикация** (Pyrogram `.session`) — для премиум-эмодзи
 - 💳 **Подписки** (Free / Starter / Pro / Business / Lifetime), кошелёк, оплата **CryptoBot** (USDT) через webhook
-- 🔗 **Реферальная система**, 🌐 **i18n** (RU/EN), режим техобслуживания, веб-API + JWT
+- 🔗 **Реферальная система**, 🌐 **i18n** (RU/EN), режим техобслуживания
 - 🛡 Роли: `super_admin` / `reseller` / `customer`
 
 ## 🧱 Стек
@@ -28,7 +28,6 @@ app/
   services/                # парсер, ИИ, публикатор, дайджест, платежи, userbot
   db/                      # модели и сессия БД
   middleware/              # tenant (авто-создание User/Project), RBAC
-  web/                     # веб-API (JWT)
   webhook.py               # FastAPI-webhook для CryptoBot
 alembic/versions/          # миграции
 docker-compose.yml  Dockerfile  deploy.sh
@@ -55,10 +54,9 @@ cd aiautopostbot
 cp .env.example .env
 ```
 
-Заполни `.env`. Секреты сгенерируй:
+Заполни `.env`. Секрет шифрования сгенерируй:
 
 ```bash
-openssl rand -hex 32   # для JWT_SECRET
 openssl rand -hex 32   # для ENCRYPTION_KEY
 ```
 
@@ -109,7 +107,7 @@ Webhook слушает порт `8080` (`/webhook/cryptobot`). Нужен пуб
 | `TWITTER_BEARER_TOKEN` | источник Twitter (опц.) |
 | `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` | userbot-публикация (опц.) |
 | `PLATFORM_FEE_RATE` | комиссия платформы, % |
-| `JWT_SECRET`, `ENCRYPTION_KEY` | веб-API и шифрование чувствительных полей БД |
+| `ENCRYPTION_KEY` | шифрование чувствительных полей БД |
 | `SUPPORT_USERNAME` | username поддержки в /help |
 
 ## 📋 Планы подписки

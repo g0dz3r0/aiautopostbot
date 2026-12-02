@@ -6,6 +6,5 @@ import sys
 os.environ.setdefault("BOT_TOKEN", "123456789:TEST-TOKEN-FOR-UNIT-TESTS")
 os.environ.setdefault("SUPER_ADMIN_IDS", "111, 222")
 os.environ.setdefault("ENCRYPTION_KEY", "unit-test-encryption-key")
-os.environ.setdefault("JWT_SECRET", "unit-test-jwt-secret")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
