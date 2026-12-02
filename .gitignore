@@ -1,0 +1,25 @@
+# Secrets — никогда не коммитить
+.env
+*.env.local
+
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Logs / temp
+logs/
+*.log
+*.bak
+
+# Tooling
+.claude/
+node_modules/
+
+# NOTE: alembic/versions/*.py was previously ignored here — that was a bug.
+# Migration files MUST be committed; they are the schema's source of truth.

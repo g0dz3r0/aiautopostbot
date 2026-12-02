@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pytest
+
+      - name: Compile check (all modules)
+        run: python -m compileall -q app main.py alembic/versions
+
+      - name: Run tests
+        env:
+          BOT_TOKEN: "123456789:CI-TEST-TOKEN"
+          SUPER_ADMIN_IDS: "111, 222"
+          ENCRYPTION_KEY: "ci-test-encryption-key"
+          JWT_SECRET: "ci-test-jwt-secret"
+        run: pytest tests/ -v
+
+      - name: Import smoke test (handler registration)
+        env:
+          BOT_TOKEN: "123456789:CI-TEST-TOKEN"
+        run: |
+          python -c "
+          from app.bot.handlers import content
+          n = sum(len(getattr(content.router, o).handlers) for o in ('message','callback_query'))
+          assert n >= 90, f'expected >=90 handlers, got {n}'
+          print(f'OK: {n} content handlers registered')
+          "
